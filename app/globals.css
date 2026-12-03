@@ -1,0 +1,6 @@
+/* The full design-system stylesheet: tailwindcss, theme presets and base rules. */
+@import "@logiup/ui/styles/globals.css";
+
+/* Tailwind v4: scan the shared packages so their class names make it into the CSS. */
+@source "../node_modules/@logiup/ui/src/**/*.{ts,tsx}";
+@source "../src/**/*.{ts,tsx}";
