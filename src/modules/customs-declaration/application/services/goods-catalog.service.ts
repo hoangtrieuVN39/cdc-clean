@@ -1,10 +1,12 @@
-import type { GoodsCatalogPage, GoodsCatalogPageRequest } from '../dto/goods-catalog.dto'
-import type { GoodsCatalogRepository } from '../ports/goods-catalog.repository'
+import type { CursorQueryDescriptor } from '@/lib/query'
+
+import type { GoodsCatalogPage } from '../dto/goods-catalog.dto'
+import type { CustomsDeclarationQueries, GoodsCatalogQuery } from '../ports/customs-declaration-queries.port'
 
 export class GoodsCatalogService {
-  constructor(private readonly repository: GoodsCatalogRepository) {}
+  constructor(private readonly queries: Pick<CustomsDeclarationQueries, 'catalog'>) {}
 
-  listGoodsCatalog(shipmentId: string, request?: GoodsCatalogPageRequest, signal?: AbortSignal): Promise<GoodsCatalogPage> {
-    return this.repository.listGoodsCatalog(shipmentId, request, signal)
+  catalogQuery(shipmentId: string, query: GoodsCatalogQuery): CursorQueryDescriptor<GoodsCatalogPage> {
+    return this.queries.catalog(shipmentId, query)
   }
 }

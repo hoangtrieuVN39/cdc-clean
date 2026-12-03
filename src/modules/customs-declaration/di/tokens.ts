@@ -1,6 +1,7 @@
 import { createToken } from '@logiup/frontend-core'
 
 import type {
+  CustomsDeclarationQueries,
   CustomsDeclarationRepository,
   CustomsDeclarationService,
   CustomsDeclarationTelemetryPort,
@@ -11,6 +12,7 @@ import type {
 
 type CustomsDeclarationDataRepository = CustomsDeclarationRepository & GoodsCatalogRepository
 
+export const CUSTOMS_DECLARATION_QUERIES = createToken<CustomsDeclarationQueries>('customs-declaration.queries')
 export const CUSTOMS_DECLARATION_DATA_ADAPTER = createToken<CustomsDeclarationDataRepository>('customs-declaration.data-adapter')
 export const CUSTOMS_DECLARATION_REPOSITORY = createToken<CustomsDeclarationRepository>('customs-declaration.repository')
 export const GOODS_CATALOG_REPOSITORY = createToken<GoodsCatalogRepository>('customs-declaration.goods-catalog-repository')

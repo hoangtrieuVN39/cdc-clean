@@ -20,7 +20,7 @@ describe('CustomsDeclarationService', () => {
         calls.push({ shipmentId, request: updateRequest, signal })
         return { revision: '5' }
       },
-    } as never)
+    }, {} as never)
 
     await expect(service.updateGoodsItems('shipment-1', request)).resolves.toEqual({ revision: '5' })
     expect(calls).toEqual([{ shipmentId: 'shipment-1', request, signal: undefined }])

@@ -1,4 +1,3 @@
-import { InMemoryCacheManager, type CacheManager } from '@/lib/infrastructure/cache-manager'
 import type { PlatformApiClient, PlatformApiResult } from '@/lib/infrastructure/platform-api'
 
 import type {
@@ -10,19 +9,17 @@ import type {
   GoodsImportResponse,
   GoodsItemPage,
   GoodsItemPageRequest,
-  GoodsItemsChange,
-  ReadOptions,
   UpdateGoodsItemsRequest,
   UpdateGoodsItemsResponse,
 } from '../../application'
 import {
-  CustomsDeclaration,
+  type CustomsDeclaration,
   CustomsDeclarationGoodsLimitExceededError,
   CustomsDeclarationNotFoundError,
   CustomsDeclarationUnavailableError,
   CustomsDeclarationValidationError,
 } from '../../domain'
-import { CustomsDeclarationCacheStore } from '../cache/customs-declaration-cache.store'
+import type { CustomsDeclarationCache } from '../cache/customs-declaration.cache'
 import { toCustomsDeclarationError } from '../platform/customs-declaration-error.mapper'
 import { toCustomsDeclaration, toGoodsItemPage, toUpdateGoodsItemsResponse } from '../platform/customs-declaration.mapper'
 import { parseCustomsDeclaration, parseGoodsItemPage, parseUpdateGoodsItemsResponse } from '../platform/customs-declaration.parser'
@@ -65,78 +62,30 @@ function isRefusedWrite(error: unknown): boolean {
 }
 
 /**
- * REPOSITORY (SSOT): Platform `shipment-customs` endpoints backed by `CustomsDeclarationCacheStore`.
- * - Snapshots & subscriptions delegate to `store`.
- * - Reads support `cache-first` (default; answers from a cached copy younger than a minute) or
- *   `network-only` (explicit reload); a read that a write overtook returns its data but leaves the
- *   cache to the write.
- * - The catalogue is cached by `store`, stale-while-revalidate.
- * - Writes write-through updated entities/rows to `store` and invalidate stale caches; a write whose
- *   outcome is unknown drops the shipment's cache.
+ * REPOSITORY: Platform `shipment-customs` endpoints.
+ * - Reads always call Platform; `CustomsDeclarationQueryOptions` caches them.
+ * - Writes keep `cache` in step: a success writes the result through, and a failure that Platform did
+ *   not clearly refuse invalidates the shipment, since the write may have been applied.
  */
 export class HttpCustomsDeclarationRepository implements CustomsDeclarationRepository, GoodsCatalogRepository {
-  private readonly store: CustomsDeclarationCacheStore
-
   constructor(
     private readonly client: PlatformApiClient,
-    cache: CacheManager = new InMemoryCacheManager(),
-  ) {
-    this.store = new CustomsDeclarationCacheStore(cache)
-  }
-
-  // --- Snapshots & Subscriptions ---
-
-  getCachedDeclaration(shipmentId: string): CustomsDeclaration | null {
-    return this.store.getDeclaration(shipmentId)
-  }
-
-  subscribeDeclaration(shipmentId: string, listener: () => void): () => void {
-    return this.store.subscribeDeclaration(shipmentId, listener)
-  }
-
-  getCachedGoodsItems(shipmentId: string, request?: GoodsItemPageRequest): GoodsItemPage | null {
-    return this.store.getGoodsItems(shipmentId, request)
-  }
-
-  subscribeGoodsItems(shipmentId: string, listener: (change: GoodsItemsChange) => void): () => void {
-    return this.store.subscribeGoodsItems(shipmentId, listener)
-  }
+    private readonly cache: CustomsDeclarationCache,
+  ) {}
 
   // --- Reads ---
 
-  async getDeclaration(shipmentId: string, { policy, signal }: ReadOptions = {}): Promise<CustomsDeclaration> {
-    signal?.throwIfAborted()
-    if (policy !== 'network-only') {
-      const cached = this.store.getFreshDeclaration(shipmentId)
-      if (cached) return cached
-    }
-
-    const readEpoch = this.store.epoch(shipmentId)
-
-    const declaration = await callPlatform(
+  getDeclaration(shipmentId: string, signal?: AbortSignal): Promise<CustomsDeclaration> {
+    return callPlatform(
       shipmentId,
       () => this.client.get(declarationPath(shipmentId), { signal, transform: parseCustomsDeclaration }),
       toCustomsDeclaration,
     )
-
-    signal?.throwIfAborted()
-
-    this.store.setDeclaration(shipmentId, declaration, readEpoch)
-    return this.store.getDeclaration(shipmentId) ?? declaration
   }
 
   /** One page of `GET .../goods`; pass the returned `nextCursor` back as `request.cursor` for the next one. */
-  async listGoodsItems(shipmentId: string, request?: GoodsItemPageRequest, { policy, signal }: ReadOptions = {}): Promise<GoodsItemPage> {
-    signal?.throwIfAborted()
-
-    if (policy !== 'network-only') {
-      const cached = this.store.getFreshGoodsItems(shipmentId, request)
-      if (cached) return cached
-    }
-
-    const readEpoch = this.store.epoch(shipmentId)
-
-    const page = await callPlatform(
+  listGoodsItems(shipmentId: string, request?: GoodsItemPageRequest, signal?: AbortSignal): Promise<GoodsItemPage> {
+    return callPlatform(
       shipmentId,
       () =>
         this.client.get(`${declarationPath(shipmentId)}/goods`, {
@@ -146,26 +95,18 @@ export class HttpCustomsDeclarationRepository implements CustomsDeclarationRepos
         }),
       toGoodsItemPage,
     )
-
-    signal?.throwIfAborted()
-
-    this.store.setGoodsItems(shipmentId, request, page, readEpoch)
-    return this.store.getGoodsItems(shipmentId, request) ?? page
   }
 
-  async listGoodsCatalog(shipmentId: string, request?: GoodsCatalogPageRequest, signal?: AbortSignal): Promise<GoodsCatalogPage> {
-    signal?.throwIfAborted()
-    return this.store.readCatalog(shipmentId, request, ({ background }) =>
-      callPlatform(
-        shipmentId,
-        () =>
-          this.client.get(`${declarationPath(shipmentId)}/goods-catalog`, {
-            query: { q: request?.q, cursor: request?.cursor, limit: request?.limit },
-            signal: background ? undefined : signal,
-            transform: parseGoodsCatalogPage,
-          }),
-        toGoodsCatalogPage,
-      ),
+  listGoodsCatalog(shipmentId: string, request?: GoodsCatalogPageRequest, signal?: AbortSignal): Promise<GoodsCatalogPage> {
+    return callPlatform(
+      shipmentId,
+      () =>
+        this.client.get(`${declarationPath(shipmentId)}/goods-catalog`, {
+          query: { q: request?.q, cursor: request?.cursor, limit: request?.limit },
+          signal,
+          transform: parseGoodsCatalogPage,
+        }),
+      toGoodsCatalogPage,
     )
   }
 
@@ -188,7 +129,7 @@ export class HttpCustomsDeclarationRepository implements CustomsDeclarationRepos
         toGoodsImportResponse,
       ),
     )
-    this.store.applyCatalogImport(shipmentId, response.customsDeclaration)
+    await this.cache.applyCatalogImport(shipmentId, response.customsDeclaration)
     return response
   }
 
@@ -212,20 +153,20 @@ export class HttpCustomsDeclarationRepository implements CustomsDeclarationRepos
         toUpdateGoodsItemsResponse,
       ),
     )
-    this.store.applyGoodsItemsUpdate(shipmentId, response.revision, request.items)
+    await this.cache.applyGoodsItemsUpdate(shipmentId, response.revision, request.items)
     return response
   }
 
   /**
    * Sends a write. Unless Platform definitely refused it, the cached shipment can no longer be trusted:
    * a revision conflict proves it stale, and a timeout, network failure, 5xx or abort may hide a write
-   * that was applied. Those failures drop it, so the next read refetches.
+   * that was applied. Those failures invalidate it, so screens showing it refetch.
    */
   private async write<T>(shipmentId: string, send: () => Promise<T>): Promise<T> {
     try {
       return await send()
     } catch (error) {
-      if (!isRefusedWrite(error)) this.store.invalidateShipment(shipmentId)
+      if (!isRefusedWrite(error)) this.cache.invalidateShipment(shipmentId)
       throw error
     }
   }

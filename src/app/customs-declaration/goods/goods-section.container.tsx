@@ -34,7 +34,7 @@ export function GoodsSectionContainer({ shipmentId }: { shipmentId: string }) {
 
   return (
     <GoodsSection
-      items={edit.items}
+      items={goods.items}
       editor={editor}
       loading={goods.loading}
       loadError={goods.error}
@@ -50,7 +50,7 @@ export function GoodsSectionContainer({ shipmentId }: { shipmentId: string }) {
         importOpen && (
           <GoodsCatalogImportContainer
             shipmentId={shipmentId}
-            expectedRevision={edit.revision}
+            expectedRevision={goods.declaration?.revision ?? null}
             onConflict={goods.reload}
             onClose={() => setImportOpen(false)}
           />

@@ -1,12 +1,5 @@
 import type { GoodsItem } from '../../domain'
 
-export type ReadPolicy = 'cache-first' | 'network-only'
-
-export interface ReadOptions {
-  policy?: ReadPolicy
-  signal?: AbortSignal
-}
-
 export interface GoodsItemPageRequest {
   cursor?: string
   limit?: number

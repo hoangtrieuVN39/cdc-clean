@@ -4,11 +4,9 @@ import { GoodsItem } from '@/modules/customs-declaration'
 
 import {
   EMPTY_DRAFTS,
-  applySavedRows,
   changedItems,
   draftValue,
   hasInvalidDraft,
-  pruneSavedDrafts,
   pruneUnchangedDrafts,
   sendableInputs,
   setDraftField,
@@ -51,11 +49,11 @@ describe('goods edit draft', () => {
     expect(sendableInputs(items, drafts).map((row) => row.id)).toEqual(['g1'])
   })
 
-  it('keeps text typed while a save was in flight and drops what was saved', () => {
-    const sent = toUpdateInputs(items, setDraftField(EMPTY_DRAFTS, first, 'description', 'Mới'))
+  it('keeps text typed while a save was in flight and drops what the saved rows now hold', () => {
+    const saved = [new GoodsItem({ id: 'g1', position: 1, itemCode: 'AT-001', hsCode: '61091000', description: 'Mới' }), second]
     const typedLater = setDraftField(setDraftField(EMPTY_DRAFTS, first, 'description', 'Mới hơn'), first, 'itemCode', 'AT-9')
-    expect(pruneSavedDrafts(typedLater, sent).get('g1')).toEqual({ description: 'Mới hơn', itemCode: 'AT-9' })
-    expect(pruneSavedDrafts(setDraftField(EMPTY_DRAFTS, first, 'description', 'Mới'), sent).size).toBe(0)
+    expect(pruneUnchangedDrafts(typedLater, saved).get('g1')).toEqual({ description: 'Mới hơn', itemCode: 'AT-9' })
+    expect(pruneUnchangedDrafts(setDraftField(EMPTY_DRAFTS, first, 'description', 'Mới'), saved).size).toBe(0)
   })
 
   it('keeps reverting to the original value while a different value is in flight', () => {
@@ -63,15 +61,8 @@ describe('goods edit draft', () => {
     const edited = setDraftField(EMPTY_DRAFTS, first, 'description', 'Mới', inFlight)
     const reverted = setDraftField(edited, first, 'description', 'Áo thun', inFlight)
     expect(reverted.get('g1')).toEqual({ description: 'Áo thun' })
-    expect(pruneSavedDrafts(reverted, [...inFlight.values()]).get('g1')).toEqual({ description: 'Áo thun' })
+    const saved = [new GoodsItem({ id: 'g1', position: 1, itemCode: 'AT-001', hsCode: '61091000', description: 'Mới' })]
+    expect(pruneUnchangedDrafts(reverted, saved).get('g1')).toEqual({ description: 'Áo thun' })
     expect(pruneUnchangedDrafts(reverted, items).size).toBe(0)
-  })
-
-  it('lays saved rows over the loaded ones', () => {
-    const saved = new Map([['g2', { id: 'g2', itemCode: 'X', hsCode: null, description: null }]])
-    const [a, b] = applySavedRows(items, saved)
-    expect(a).toBe(first)
-    expect(b.itemCode).toBe('X')
-    expect(b.position).toBe(2)
   })
 })

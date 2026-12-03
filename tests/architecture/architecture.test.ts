@@ -77,22 +77,23 @@ describe('architecture rules', () => {
     ).toEqual([])
   })
 
-  it('application imports only its own application and domain, and no package', () => {
+  it('application imports only its own application and domain, lib/query, and no package', () => {
     expect(
       violations((file, _specifier, resolved) => {
         if (layerOf(file.path) !== 'application') return false
+        if (/^lib\/query(\/|$)/.test(resolved)) return false
         return moduleOf(resolved) !== moduleOf(file.path) || !['application', 'domain'].includes(layerOf(resolved) ?? '')
       }),
     ).toEqual([])
   })
 
-  it('infrastructure imports only its own module, lib/infrastructure and lib/validation', () => {
+  it('infrastructure imports only its own module, lib/infrastructure, lib/query and lib/validation', () => {
     expect(
       violations((file, _specifier, resolved) => {
         if (layerOf(file.path) !== 'infrastructure') return false
         if (!resolved) return true
         const ctx = moduleOf(file.path)
-        return !resolved.startsWith(`modules/${ctx}/`) && !/^lib\/(infrastructure|validation)\//.test(resolved)
+        return !resolved.startsWith(`modules/${ctx}/`) && !/^lib\/(infrastructure|query|validation)(\/|$)/.test(resolved)
       }),
     ).toEqual([])
   })
@@ -114,11 +115,17 @@ describe('architecture rules', () => {
     expect(violations((file, _specifier, resolved) => file.path.startsWith('lib/') && /^(modules|shared|app)\//.test(resolved))).toEqual([])
   })
 
+  it('lib/query, which application code may use, imports no package and nothing outside lib/query', () => {
+    expect(
+      violations((file, _specifier, resolved) => file.path.startsWith('lib/query/') && !resolved.startsWith('lib/query')),
+    ).toEqual([])
+  })
+
   it('React lives in app code and shared UI and hooks only', () => {
     expect(
       violations(
         (file, specifier) =>
-          !/^(app\/|shared\/(hooks\/|ui\/|pagination\/use-))/.test(file.path) &&
+          !/^(app\/|shared\/(hooks\/|ui\/))/.test(file.path) &&
           /^(react|react-dom)(\/|$)|^@logiup\/frontend-core\/react$/.test(specifier),
         () => true,
       ),

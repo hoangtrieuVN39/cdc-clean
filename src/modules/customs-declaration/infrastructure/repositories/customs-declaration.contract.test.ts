@@ -1,10 +1,12 @@
-import { describe, expect, it, vi } from 'vitest'
+import type { InfiniteData, QueryKey } from '@tanstack/query-core'
+import { describe, expect, it } from 'vitest'
 
-import { InMemoryCacheManager } from '@/lib/infrastructure/cache-manager'
 import { createPlatformApiClient } from '@/lib/infrastructure/platform-api'
-import type { CustomsDeclarationRepository, GoodsCatalogRepository, GoodsItemsChange } from '../../application'
+import { createQueryClient } from '@/lib/infrastructure/query-client'
+import type { CustomsDeclarationRepository, GoodsCatalogRepository, GoodsItemPage } from '../../application'
 import { CustomsDeclaration, CustomsDeclarationRevisionConflictError } from '../../domain'
-import { CustomsDeclarationCacheStore } from '../cache/customs-declaration-cache.store'
+import { CustomsDeclarationCache } from '../cache/customs-declaration.cache'
+import { CustomsDeclarationQueryOptions } from '../cache/customs-declaration.queries'
 import { HttpCustomsDeclarationRepository } from './http-customs-declaration.repository'
 import { MockCustomsDeclarationRepository } from './mock-customs-declaration.repository'
 
@@ -16,7 +18,7 @@ const CATALOG_FIXTURE = [
   { id: 'cat-3', name: 'Giày thể thao', itemCode: 'GT-003', hsCode: '64041100' },
 ] as const
 
-function createHttpFixture(cacheManager: InMemoryCacheManager): CustomsDeclarationAdapter {
+function createHttpFixture(cache: CustomsDeclarationCache): CustomsDeclarationAdapter {
   const shipments = new Map(
     ['a', 'b'].map((id) => [
       id,
@@ -119,17 +121,33 @@ function createHttpFixture(cacheManager: InMemoryCacheManager): CustomsDeclarati
       return Response.json({ id: shipment.id, shipmentId: shipment.shipmentId, revision: String(shipment.revision) })
     },
   })
-  return new HttpCustomsDeclarationRepository(client, cacheManager)
+  return new HttpCustomsDeclarationRepository(client, cache)
 }
 
-const adapters: { name: string; namespace: string; create: (cache: InMemoryCacheManager) => CustomsDeclarationAdapter }[] = [
-  { name: 'HTTP', namespace: 'customs-declaration', create: createHttpFixture },
-  { name: 'in-memory', namespace: 'customs-declaration.mock', create: (cache) => new MockCustomsDeclarationRepository(cache) },
+const adapters: { name: string; create: (cache: CustomsDeclarationCache) => CustomsDeclarationAdapter }[] = [
+  { name: 'HTTP', create: createHttpFixture },
+  { name: 'in-memory', create: (cache) => new MockCustomsDeclarationRepository(cache) },
 ]
 
-describe.each(adapters)('$name customs declaration contract', ({ create, namespace }) => {
+describe.each(adapters)('$name customs declaration contract', ({ create }) => {
+  function setup() {
+    const client = createQueryClient()
+    const cache = new CustomsDeclarationCache(client)
+    const repository = create(cache)
+    const queries = new CustomsDeclarationQueryOptions(repository, cache)
+    const loadShipment = async (shipmentId: string) => {
+      await client.fetchQuery(queries.declaration(shipmentId))
+      await client.fetchInfiniteQuery(queries.goodsItems(shipmentId, 50))
+    }
+    const cachedDeclaration = (shipmentId: string) => client.getQueryData<CustomsDeclaration>(cache.declarationKey(shipmentId))
+    const cachedGoods = (shipmentId: string) =>
+      client.getQueryData<InfiniteData<GoodsItemPage>>(cache.goodsItemsKey(shipmentId, 50))?.pages.flatMap((page) => page.items)
+    const isInvalidated = (key: QueryKey) => client.getQueryState(key)?.isInvalidated
+    return { client, cache, repository, queries, loadShipment, cachedDeclaration, cachedGoods, isInvalidated }
+  }
+
   it('continues after the returned cursor without repeating the first page', async () => {
-    const repository = create(new InMemoryCacheManager())
+    const { repository } = setup()
     const first = await repository.listGoodsItems('a', { limit: 1 })
     expect(first.items.map((item) => item.id)).toEqual(['goods-1'])
     expect(first.nextCursor).not.toBeNull()
@@ -138,36 +156,19 @@ describe.each(adapters)('$name customs declaration contract', ({ create, namespa
     expect(second.nextCursor).toBeNull()
   })
 
-  it('replaces a stale cached revision on a network-only read', async () => {
-    const cache = new InMemoryCacheManager()
-    const repository = create(cache)
-    new CustomsDeclarationCacheStore(cache, namespace).setDeclaration('a', new CustomsDeclaration({ id: 'decl-a', shipmentId: 'a', revision: 'old' }))
-    expect((await repository.getDeclaration('a')).revision).toBe('old')
-    expect((await repository.getDeclaration('a', { policy: 'network-only' })).revision).toBe('1')
-    expect((await repository.getDeclaration('a')).revision).toBe('1')
-  })
-
   it('does not change the goods or revision of shipment B when saving A', async () => {
-    const repository = create(new InMemoryCacheManager())
+    const { repository } = setup()
     await repository.updateGoodsItems('a', {
       expectedRevision: '1', items: [{ id: 'goods-1', itemCode: 'AT-001', hsCode: '61091000', description: 'Edited in A' }],
     })
-    expect((await repository.getDeclaration('a', { policy: 'network-only' })).revision).toBe('2')
-    expect((await repository.getDeclaration('b', { policy: 'network-only' })).revision).toBe('1')
-    expect((await repository.listGoodsItems('b', undefined, { policy: 'network-only' })).items[0].description).toBe('Áo thun cotton')
+    expect((await repository.getDeclaration('a')).revision).toBe('2')
+    expect((await repository.getDeclaration('b')).revision).toBe('1')
+    expect((await repository.listGoodsItems('b')).items[0].description).toBe('Áo thun cotton')
   })
 
-  it('writes through updateGoodsItems to cached declaration and goods pages and notifies subscribers', async () => {
-    const repository = create(new InMemoryCacheManager())
-    const declarationListener = vi.fn()
-    const goodsChanges: GoodsItemsChange[] = []
-    repository.subscribeDeclaration('a', declarationListener)
-    repository.subscribeGoodsItems('a', (change) => goodsChanges.push(change))
-
-    await repository.getDeclaration('a')
-    await repository.listGoodsItems('a', { limit: 50 })
-    declarationListener.mockClear()
-    goodsChanges.length = 0
+  it('writes updateGoodsItems through to the cached declaration and goods pages', async () => {
+    const { repository, cache, loadShipment, cachedDeclaration, cachedGoods, isInvalidated } = setup()
+    await loadShipment('a')
 
     const response = await repository.updateGoodsItems('a', {
       expectedRevision: '1',
@@ -175,18 +176,14 @@ describe.each(adapters)('$name customs declaration contract', ({ create, namespa
     })
 
     expect(response.revision).toBe('2')
-    expect(repository.getCachedDeclaration('a')?.revision).toBe('2')
-    expect(repository.getCachedGoodsItems('a', { limit: 50 })?.items[0].description).toBe('Áo mới')
-    expect(declarationListener).toHaveBeenCalledTimes(1)
-    expect(goodsChanges).toEqual(['updated'])
+    expect(cachedDeclaration('a')?.revision).toBe('2')
+    expect(cachedGoods('a')?.[0].description).toBe('Áo mới')
+    expect(isInvalidated(cache.goodsItemsKey('a', 50))).toBe(false)
   })
 
-  it('rejects updateGoodsItems on revision conflict and invalidates shipment caches', async () => {
-    const repository = create(new InMemoryCacheManager())
-    const goodsChanges: GoodsItemsChange[] = []
-    await repository.getDeclaration('a')
-    await repository.listGoodsItems('a', { limit: 50 })
-    repository.subscribeGoodsItems('a', (change) => goodsChanges.push(change))
+  it('rejects updateGoodsItems on revision conflict and invalidates the shipment', async () => {
+    const { repository, cache, loadShipment, isInvalidated } = setup()
+    await loadShipment('a')
 
     await expect(
       repository.updateGoodsItems('a', {
@@ -195,13 +192,12 @@ describe.each(adapters)('$name customs declaration contract', ({ create, namespa
       }),
     ).rejects.toBeInstanceOf(CustomsDeclarationRevisionConflictError)
 
-    expect(repository.getCachedDeclaration('a')).toBeNull()
-    expect(repository.getCachedGoodsItems('a', { limit: 50 })).toBeNull()
-    expect(goodsChanges).toEqual(['shipment-invalidated'])
+    expect(isInvalidated(cache.declarationKey('a'))).toBe(true)
+    expect(isInvalidated(cache.goodsItemsKey('a', 50))).toBe(true)
   })
 
   it('lists goods catalog with search filter, cursor pagination, and inDeclaration markers', async () => {
-    const repository = create(new InMemoryCacheManager())
+    const { repository } = setup()
     const page1 = await repository.listGoodsCatalog('a', { limit: 1 })
     expect(page1.items.map((item) => item.id)).toEqual(['cat-1'])
     expect(page1.items[0].inDeclaration).toBe(true)
@@ -215,14 +211,12 @@ describe.each(adapters)('$name customs declaration contract', ({ create, namespa
     expect(filtered.items.map((item) => item.id)).toEqual(['cat-2'])
   })
 
-  it('imports catalog items, reports duplicates and missing IDs, updates declaration, and invalidates lists', async () => {
-    const repository = create(new InMemoryCacheManager())
-    const goodsChanges: GoodsItemsChange[] = []
-    await repository.getDeclaration('a')
-    await repository.listGoodsItems('a', { limit: 50 })
-    const catalogBefore = await repository.listGoodsCatalog('a', { q: 'QJ-002' })
-    expect(catalogBefore.items[0].inDeclaration).toBe(false)
-    repository.subscribeGoodsItems('a', (change) => goodsChanges.push(change))
+  it('imports catalog items, reports duplicates and missing IDs, updates the declaration, and invalidates lists', async () => {
+    const { client, repository, cache, queries, loadShipment, cachedDeclaration, isInvalidated } = setup()
+    await loadShipment('a')
+    const catalogQuery = queries.catalog('a', { q: 'QJ-002', limit: 50 })
+    const catalogBefore = await client.fetchInfiniteQuery(catalogQuery)
+    expect(catalogBefore.pages[0].items[0].inDeclaration).toBe(false)
 
     const response = await repository.importGoodsFromCatalog('a', {
       expectedRevision: '1',
@@ -236,30 +230,26 @@ describe.each(adapters)('$name customs declaration contract', ({ create, namespa
       { catalogItemId: 'cat-1', name: 'Áo thun cotton', matchedGoodsItemIds: ['goods-1'] },
     ])
     expect(response.notFound).toEqual(['cat-missing'])
-    expect(repository.getCachedDeclaration('a')?.revision).toBe('2')
-    expect(repository.getCachedGoodsItems('a', { limit: 50 })).toBeNull()
-    expect(goodsChanges).toEqual(['goods-invalidated'])
+    expect(cachedDeclaration('a')?.revision).toBe('2')
+    expect(isInvalidated(cache.goodsItemsKey('a', 50))).toBe(true)
+    expect(isInvalidated(catalogQuery.queryKey)).toBe(true)
 
     const reloadedGoods = await repository.listGoodsItems('a', { limit: 50 })
     expect(reloadedGoods.items.map((item) => item.itemCode)).toContain('QJ-002')
-
     const catalogAfter = await repository.listGoodsCatalog('a', { q: 'QJ-002' })
     expect(catalogAfter.items[0].inDeclaration).toBe(true)
   })
 
-  it('rejects importGoodsFromCatalog on revision conflict and invalidates shipment caches', async () => {
-    const repository = create(new InMemoryCacheManager())
-    const goodsChanges: GoodsItemsChange[] = []
-    await repository.getDeclaration('a')
-    await repository.listGoodsItems('a', { limit: 50 })
-    repository.subscribeGoodsItems('a', (change) => goodsChanges.push(change))
+  it('rejects importGoodsFromCatalog on revision conflict and invalidates the shipment', async () => {
+    const { repository, cache, loadShipment, isInvalidated } = setup()
+    await loadShipment('a')
 
     await expect(
       repository.importGoodsFromCatalog('a', { expectedRevision: 'stale', catalogItemIds: ['cat-2'] }),
     ).rejects.toBeInstanceOf(CustomsDeclarationRevisionConflictError)
 
-    expect(repository.getCachedDeclaration('a')).toBeNull()
-    expect(repository.getCachedGoodsItems('a', { limit: 50 })).toBeNull()
-    expect(goodsChanges).toEqual(['shipment-invalidated'])
+    expect(isInvalidated(cache.declarationKey('a'))).toBe(true)
+    expect(isInvalidated(cache.goodsItemsKey('a', 50))).toBe(true)
   })
 })
+

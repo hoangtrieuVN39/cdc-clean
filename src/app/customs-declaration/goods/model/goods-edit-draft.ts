@@ -1,5 +1,5 @@
 import {
-  GoodsItem,
+  type GoodsItem,
   isValidGoodsItemEditValue,
   normalizeGoodsItemEditValue,
   type GoodsItemEditField,
@@ -7,7 +7,6 @@ import {
 } from '@/modules/customs-declaration'
 
 /** Where auto-save stands, for the indicator above the table. */
-export type GoodsSaveStatus = 'idle' | 'unsaved' | 'invalid' | 'saving' | 'saved' | 'failed'
 
 export const EDITABLE_FIELDS: readonly GoodsItemEditField[] = ['itemCode', 'hsCode', 'description']
 
@@ -36,14 +35,19 @@ export function setDraftField(
 ): GoodsDrafts {
   const next = new Map(drafts)
   const row = { ...next.get(item.id) }
+  
   const normalized = normalizeGoodsItemEditValue(value)
   const matchesSaved = normalized === normalizeGoodsItemEditValue(savedValue(item, field))
+  
   const pending = inFlight?.get(item.id)
   const matchesInFlight = pending === undefined || normalized === pending[field]
+  
   if (matchesSaved && matchesInFlight) delete row[field]
   else row[field] = value
+
   if (Object.keys(row).length === 0) next.delete(item.id)
   else next.set(item.id, row)
+  
   return next
 }
 
@@ -79,22 +83,10 @@ export function sendableInputs(items: readonly GoodsItem[], drafts: GoodsDrafts)
   return toUpdateInputs(valid, drafts)
 }
 
-/** After a save: drop the typed text the Platform now holds. Text typed while the request was in flight stays. */
-export function pruneSavedDrafts(drafts: GoodsDrafts, saved: readonly UpdateGoodsItemInput[]): GoodsDrafts {
-  const next = new Map(drafts)
-  for (const row of saved) {
-    const typed = { ...next.get(row.id) }
-    for (const field of EDITABLE_FIELDS) {
-      const value = typed[field]
-      if (value !== undefined && normalizeGoodsItemEditValue(value) === row[field]) delete typed[field]
-    }
-    if (Object.keys(typed).length === 0) next.delete(row.id)
-    else next.set(row.id, typed)
-  }
-  return next
-}
-
-/** Drops draft fields that already match the confirmed rows (e.g. reverted while a failing save was in flight). */
+/**
+ * Drops draft fields that already match the rows as the server holds them: after a save reaches the cache,
+ * or a revert typed while a save that then failed was in flight. Returns `drafts` itself when nothing matched.
+ */
 export function pruneUnchangedDrafts(drafts: GoodsDrafts, items: readonly GoodsItem[]): GoodsDrafts {
   if (drafts.size === 0) return drafts
   const byId = new Map(items.map((item) => [item.id, item]))
@@ -103,7 +95,9 @@ export function pruneUnchangedDrafts(drafts: GoodsDrafts, items: readonly GoodsI
   for (const [id, fields] of drafts) {
     const item = byId.get(id)
     if (!item) continue
+
     const remaining = { ...fields }
+    
     for (const field of EDITABLE_FIELDS) {
       const value = remaining[field]
       if (value !== undefined && normalizeGoodsItemEditValue(value) === normalizeGoodsItemEditValue(savedValue(item, field))) {
@@ -111,17 +105,10 @@ export function pruneUnchangedDrafts(drafts: GoodsDrafts, items: readonly GoodsI
         changed = true
       }
     }
+    
     if (Object.keys(remaining).length === 0) next.delete(id)
     else next.set(id, remaining)
   }
   return changed ? next : drafts
 }
 
-/** The rows as the Platform now holds them: `items` with the saved rows laid over. */
-export function applySavedRows(items: readonly GoodsItem[], saved: ReadonlyMap<string, UpdateGoodsItemInput>): GoodsItem[] {
-  if (saved.size === 0) return items as GoodsItem[]
-  return items.map((item) => {
-    const row = saved.get(item.id)
-    return row ? new GoodsItem({ id: item.id, position: item.position, itemCode: row.itemCode, hsCode: row.hsCode, description: row.description }) : item
-  })
-}

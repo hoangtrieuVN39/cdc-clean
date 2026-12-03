@@ -2,20 +2,14 @@ import type { CustomsDeclaration } from '../../domain'
 import type {
   GoodsItemPage,
   GoodsItemPageRequest,
-  ReadOptions,
   UpdateGoodsItemsRequest,
   UpdateGoodsItemsResponse,
 } from '../dto/customs-declaration.dto'
 
-export type GoodsItemsChange = 'updated' | 'goods-invalidated' | 'shipment-invalidated'
-
+/** Reads always go to the source; caching is the job of `CustomsDeclarationQueries`. */
 export interface CustomsDeclarationRepository {
-  getDeclaration(shipmentId: string, options?: ReadOptions): Promise<CustomsDeclaration>
-  getCachedDeclaration(shipmentId: string): CustomsDeclaration | null
-  subscribeDeclaration(shipmentId: string, listener: () => void): () => void
-  listGoodsItems(shipmentId: string, request?: GoodsItemPageRequest, options?: ReadOptions): Promise<GoodsItemPage>
-  getCachedGoodsItems(shipmentId: string, request?: GoodsItemPageRequest): GoodsItemPage | null
-  subscribeGoodsItems(shipmentId: string, listener: (change: GoodsItemsChange) => void): () => void
+  getDeclaration(shipmentId: string, signal?: AbortSignal): Promise<CustomsDeclaration>
+  listGoodsItems(shipmentId: string, request?: GoodsItemPageRequest, signal?: AbortSignal): Promise<GoodsItemPage>
   updateGoodsItems(
     shipmentId: string,
     request: UpdateGoodsItemsRequest,

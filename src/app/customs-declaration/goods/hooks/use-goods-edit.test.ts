@@ -7,23 +7,61 @@ import { GoodsItem, type CustomsDeclarationService, type UpdateGoodsItemsRequest
 import { AUTOSAVE_DEBOUNCE_MS, useGoodsEdit } from './use-goods-edit'
 
 const item = new GoodsItem({ id: 'g1', position: 1, itemCode: 'AT-001', hsCode: '61091000', description: 'Áo thun' })
-const loadedItems = [item]
 
-/** A service whose requests stay open until the test settles them. */
-function controllableService() {
+interface Loaded {
+  revision: string | null
+  items: readonly GoodsItem[]
+}
+
+/**
+ * A service backed by a stand-in for the query cache, the way the real one behaves: a save answers
+ * first, and the hook sees the saved revision and rows a tick later. Requests stay open until the test
+ * settles them.
+ */
+function setup() {
   const requests: UpdateGoodsItemsRequest[] = []
-  const settle: Array<(revision: string) => void> = []
+  const answer: Array<(revision: string) => void> = []
   const fail: Array<(error: unknown) => void> = []
+  let loaded: Loaded = { revision: '1', items: [item] }
+  let written: Loaded = loaded
+
   const service: Pick<CustomsDeclarationService, 'updateGoodsItems'> = {
     updateGoodsItems: (_shipmentId: string, request: UpdateGoodsItemsRequest) => {
       requests.push(request)
       const { promise, resolve, reject } = Promise.withResolvers<{ revision: string }>()
-      settle.push((revision) => resolve({ revision }))
+      answer.push((revision) => {
+        const updates = new Map(request.items.map((row) => [row.id, row]))
+        written = {
+          revision,
+          items: written.items.map((row) => {
+            const update = updates.get(row.id)
+            return update ? new GoodsItem({ ...update, position: row.position }) : row
+          }),
+        }
+        resolve({ revision })
+      })
       fail.push(reject)
       return promise
     },
   }
-  return { service, requests, settle, fail }
+
+  const onFailure = vi.fn()
+  const hook = renderHook((props: Loaded) => useGoodsEdit(service, 'shipment-1', props.revision, props.items, onFailure), {
+    initialProps: loaded,
+  })
+  const tick = (ms: number) => act(async () => void vi.advanceTimersByTime(ms))
+  /** The cache tells the screen about the write. */
+  const syncCache = () => act(() => hook.rerender((loaded = written)))
+  /** Platform answers request `index`, and the cache then reaches the screen. */
+  const settle = async (index: number, revision: string) => {
+    await act(async () => answer[index](revision))
+    syncCache()
+  }
+  /** Someone else's change reaches the screen (import, reload, conflict). */
+  const loadFromServer = (next: Loaded) => act(() => hook.rerender((loaded = written = next)))
+  const current = () => loaded
+
+  return { result: hook.result, requests, fail, onFailure, tick, settle, syncCache, loadFromServer, current, answer }
 }
 
 describe('useGoodsEdit auto-save', () => {
@@ -31,10 +69,7 @@ describe('useGoodsEdit auto-save', () => {
   afterEach(() => vi.useRealTimers())
 
   it('sends text typed during a save as a second request on the new revision, then reports saved', async () => {
-    const { service, requests, settle } = controllableService()
-    const onFailure = vi.fn()
-    const { result } = renderHook(() => useGoodsEdit(service, 'shipment-1', '1', loadedItems, onFailure))
-    const tick = (ms: number) => act(async () => void vi.advanceTimersByTime(ms))
+    const { result, requests, onFailure, tick, settle, current } = setup()
 
     act(() => result.current.setField(item, 'description', 'A'))
     expect(result.current.status).toBe('unsaved')
@@ -48,32 +83,27 @@ describe('useGoodsEdit auto-save', () => {
     await tick(AUTOSAVE_DEBOUNCE_MS)
     expect(requests).toHaveLength(1)
 
-    await act(async () => settle[0]('2'))
-    expect(result.current.revision).toBe('2')
-    expect(result.current.valueOf(item, 'description')).toBe('AB')
+    await settle(0, '2')
+    expect(result.current.valueOf(current().items[0], 'description')).toBe('AB')
     expect(result.current.status).toBe('unsaved')
 
     await tick(AUTOSAVE_DEBOUNCE_MS)
     expect(requests).toHaveLength(2)
     expect(requests[1]).toMatchObject({ expectedRevision: '2', items: [{ id: 'g1', description: 'AB' }] })
 
-    await act(async () => settle[1]('3'))
-    expect(result.current.revision).toBe('3')
+    await settle(1, '3')
     expect(result.current.status).toBe('saved')
-    expect(result.current.items[0].description).toBe('AB')
+    expect(result.current.hasUnsaved).toBe(false)
+    expect(result.current.valueOf(current().items[0], 'description')).toBe('AB')
     expect(onFailure).not.toHaveBeenCalled()
   })
 
   it('keeps and saves a revert to the original value typed while a save is in flight', async () => {
-    const { service, requests, settle } = controllableService()
-    const onFailure = vi.fn()
-    const { result } = renderHook(() => useGoodsEdit(service, 'shipment-1', '1', loadedItems, onFailure))
-    const tick = (ms: number) => act(async () => void vi.advanceTimersByTime(ms))
+    const { result, requests, onFailure, tick, settle, current } = setup()
 
     act(() => result.current.setField(item, 'description', 'A'))
     await tick(AUTOSAVE_DEBOUNCE_MS)
     expect(requests).toHaveLength(1)
-    expect(requests[0]).toMatchObject({ expectedRevision: '1', items: [{ id: 'g1', description: 'A' }] })
 
     // User reverts back to the original value while saving 'A' is still in flight.
     act(() => result.current.setField(item, 'description', 'Áo thun'))
@@ -82,27 +112,22 @@ describe('useGoodsEdit auto-save', () => {
     expect(requests).toHaveLength(1)
 
     // Save 1 succeeds with 'A' at rev '2'; the reverted draft must stay visible and queue save 2.
-    await act(async () => settle[0]('2'))
-    expect(result.current.revision).toBe('2')
-    expect(result.current.valueOf(result.current.items[0], 'description')).toBe('Áo thun')
+    await settle(0, '2')
+    expect(result.current.valueOf(current().items[0], 'description')).toBe('Áo thun')
     expect(result.current.status).toBe('unsaved')
 
     await tick(AUTOSAVE_DEBOUNCE_MS)
     expect(requests).toHaveLength(2)
     expect(requests[1]).toMatchObject({ expectedRevision: '2', items: [{ id: 'g1', description: 'Áo thun' }] })
 
-    await act(async () => settle[1]('3'))
-    expect(result.current.revision).toBe('3')
+    await settle(1, '3')
     expect(result.current.status).toBe('saved')
-    expect(result.current.items[0].description).toBe('Áo thun')
+    expect(current().items[0].description).toBe('Áo thun')
     expect(onFailure).not.toHaveBeenCalled()
   })
 
   it('drops a reverted-to-original draft if the in-flight save fails instead of sending a no-op save', async () => {
-    const { service, requests, fail } = controllableService()
-    const onFailure = vi.fn()
-    const { result } = renderHook(() => useGoodsEdit(service, 'shipment-1', '1', loadedItems, onFailure))
-    const tick = (ms: number) => act(async () => void vi.advanceTimersByTime(ms))
+    const { result, requests, fail, tick, current } = setup()
 
     act(() => result.current.setField(item, 'description', 'A'))
     await tick(AUTOSAVE_DEBOUNCE_MS)
@@ -113,8 +138,41 @@ describe('useGoodsEdit auto-save', () => {
 
     expect(result.current.status).toBe('idle')
     expect(result.current.hasUnsaved).toBe(false)
-    expect(result.current.valueOf(result.current.items[0], 'description')).toBe('Áo thun')
+    expect(result.current.valueOf(current().items[0], 'description')).toBe('Áo thun')
     await tick(AUTOSAVE_DEBOUNCE_MS)
     expect(requests).toHaveLength(1)
+  })
+
+  it('keeps showing the typed text and sends nothing until the cache shows the save', async () => {
+    const { result, requests, answer, tick, syncCache, current } = setup()
+
+    act(() => result.current.setField(item, 'description', 'A'))
+    await tick(AUTOSAVE_DEBOUNCE_MS)
+    await act(async () => answer[0]('2'))
+
+    // Platform answered but the screen still has the old rows: no flash of the old value, no resend on blur.
+    expect(result.current.valueOf(current().items[0], 'description')).toBe('A')
+    act(() => result.current.flush())
+    await tick(AUTOSAVE_DEBOUNCE_MS)
+    expect(requests).toHaveLength(1)
+
+    syncCache()
+    expect(result.current.valueOf(current().items[0], 'description')).toBe('A')
+    expect(result.current.status).toBe('saved')
+    await tick(AUTOSAVE_DEBOUNCE_MS)
+    expect(requests).toHaveLength(1)
+  })
+
+  it('drops the drafts when the declaration changes from elsewhere', async () => {
+    const { result, requests, tick, loadFromServer } = setup()
+
+    act(() => result.current.setField(item, 'description', 'A'))
+    const imported = new GoodsItem({ id: 'g2', position: 2, itemCode: 'QJ-002', hsCode: '62034200', description: 'Quần jean' })
+    loadFromServer({ revision: '5', items: [item, imported] })
+
+    expect(result.current.valueOf(item, 'description')).toBe('Áo thun')
+    expect(result.current.hasUnsaved).toBe(false)
+    await tick(AUTOSAVE_DEBOUNCE_MS)
+    expect(requests).toHaveLength(0)
   })
 })

@@ -1,5 +1,3 @@
-import { InMemoryCacheManager, type CacheManager } from '@/lib/infrastructure/cache-manager'
-
 import type {
   CustomsDeclarationRepository,
   GoodsCatalogPage,
@@ -10,8 +8,6 @@ import type {
   GoodsImportResponse,
   GoodsItemPage,
   GoodsItemPageRequest,
-  GoodsItemsChange,
-  ReadOptions,
   UpdateGoodsItemsRequest,
   UpdateGoodsItemsResponse,
 } from '../../application'
@@ -22,7 +18,7 @@ import {
   GoodsCatalogItem,
   GoodsItem,
 } from '../../domain'
-import { CustomsDeclarationCacheStore } from '../cache/customs-declaration-cache.store'
+import type { CustomsDeclarationCache } from '../cache/customs-declaration.cache'
 
 const DEFAULT_PAGE_SIZE = 50
 const MAX_GOODS_ITEMS = 200
@@ -61,53 +57,20 @@ function paginate<T>(items: T[], cursor?: string, limit = DEFAULT_PAGE_SIZE): { 
 
 /** REPOSITORY: in-memory stand-in for Platform, for local development only. No latency, no network failures. */
 export class MockCustomsDeclarationRepository implements CustomsDeclarationRepository, GoodsCatalogRepository {
-  private readonly store: CustomsDeclarationCacheStore
   private readonly shipments = new Map<string, ShipmentState>()
 
-  constructor(cache: CacheManager = new InMemoryCacheManager()) {
-    this.store = new CustomsDeclarationCacheStore(cache, 'customs-declaration.mock')
-  }
-
-  // --- Snapshots & Subscriptions ---
-
-  getCachedDeclaration(shipmentId: string): CustomsDeclaration | null {
-    return this.store.getDeclaration(shipmentId)
-  }
-
-  subscribeDeclaration(shipmentId: string, listener: () => void): () => void {
-    return this.store.subscribeDeclaration(shipmentId, listener)
-  }
-
-  getCachedGoodsItems(shipmentId: string, request?: GoodsItemPageRequest): GoodsItemPage | null {
-    return this.store.getGoodsItems(shipmentId, request)
-  }
-
-  subscribeGoodsItems(shipmentId: string, listener: (change: GoodsItemsChange) => void): () => void {
-    return this.store.subscribeGoodsItems(shipmentId, listener)
-  }
+  constructor(private readonly cache: CustomsDeclarationCache) {}
 
   // --- Reads ---
 
-  async getDeclaration(shipmentId: string, options?: ReadOptions): Promise<CustomsDeclaration> {
-    options?.signal?.throwIfAborted()
-    if (options?.policy !== 'network-only') {
-      const cached = this.store.getFreshDeclaration(shipmentId)
-      if (cached) return cached
-    }
-    const next = this.declaration(shipmentId, this.shipment(shipmentId))
-    this.store.setDeclaration(shipmentId, next)
-    return next
+  async getDeclaration(shipmentId: string, signal?: AbortSignal): Promise<CustomsDeclaration> {
+    signal?.throwIfAborted()
+    return this.declaration(shipmentId, this.shipment(shipmentId))
   }
 
-  async listGoodsItems(shipmentId: string, request?: GoodsItemPageRequest, options?: ReadOptions): Promise<GoodsItemPage> {
-    options?.signal?.throwIfAborted()
-    if (options?.policy !== 'network-only') {
-      const cached = this.store.getFreshGoodsItems(shipmentId, request)
-      if (cached) return cached
-    }
-    const page = paginate(this.shipment(shipmentId).goodsItems, request?.cursor, request?.limit)
-    this.store.setGoodsItems(shipmentId, request, page)
-    return page
+  async listGoodsItems(shipmentId: string, request?: GoodsItemPageRequest, signal?: AbortSignal): Promise<GoodsItemPage> {
+    signal?.throwIfAborted()
+    return paginate(this.shipment(shipmentId).goodsItems, request?.cursor, request?.limit)
   }
 
   async listGoodsCatalog(shipmentId: string, request?: GoodsCatalogPageRequest, signal?: AbortSignal): Promise<GoodsCatalogPage> {
@@ -122,7 +85,7 @@ export class MockCustomsDeclarationRepository implements CustomsDeclarationRepos
     signal?.throwIfAborted()
     const state = this.shipment(shipmentId)
     if (request.expectedRevision !== String(state.revision)) {
-      this.store.invalidateShipment(shipmentId)
+      this.cache.invalidateShipment(shipmentId)
       throw new CustomsDeclarationRevisionConflictError()
     }
 
@@ -156,7 +119,7 @@ export class MockCustomsDeclarationRepository implements CustomsDeclarationRepos
     state.revision += 1
 
     const customsDeclaration = this.declaration(shipmentId, state)
-    this.store.applyCatalogImport(shipmentId, customsDeclaration)
+    await this.cache.applyCatalogImport(shipmentId, customsDeclaration)
 
     return {
       customsDeclaration,
@@ -172,7 +135,7 @@ export class MockCustomsDeclarationRepository implements CustomsDeclarationRepos
     signal?.throwIfAborted()
     const state = this.shipment(shipmentId)
     if (request.expectedRevision !== String(state.revision)) {
-      this.store.invalidateShipment(shipmentId)
+      this.cache.invalidateShipment(shipmentId)
       throw new CustomsDeclarationRevisionConflictError()
     }
 
@@ -192,7 +155,7 @@ export class MockCustomsDeclarationRepository implements CustomsDeclarationRepos
     state.revision += 1
 
     const nextRevision = String(state.revision)
-    this.store.applyGoodsItemsUpdate(shipmentId, nextRevision, request.items)
+    await this.cache.applyGoodsItemsUpdate(shipmentId, nextRevision, request.items)
 
     return { revision: nextRevision }
   }

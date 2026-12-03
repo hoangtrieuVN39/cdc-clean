@@ -4,8 +4,6 @@
 export type {
   GoodsItemPage,
   GoodsItemPageRequest,
-  ReadOptions,
-  ReadPolicy,
   UpdateGoodsItemInput,
   UpdateGoodsItemsRequest,
   UpdateGoodsItemsResponse,
@@ -27,13 +25,13 @@ export type {
   CustomsDeclarationTelemetryPort,
   GoodsCatalogImportOperation,
 } from './ports/customs-declaration-telemetry.port'
-export type { CustomsDeclarationRepository, GoodsItemsChange } from './ports/customs-declaration.repository'
+export type { CustomsDeclarationQueries, GoodsCatalogQuery } from './ports/customs-declaration-queries.port'
+export type { CustomsDeclarationRepository } from './ports/customs-declaration.repository'
 export type { GoodsCatalogRepository } from './ports/goods-catalog.repository'
 
 // Application services
 export { CustomsDeclarationService } from './services/customs-declaration.service'
 export { GoodsCatalogService } from './services/goods-catalog.service'
-export type { GoodsItemsSnapshot } from './services/goods-items-read-session'
 
 // Workflow use cases (multi-port orchestration)
 export { ImportGoodsFromCatalogUseCase } from './use-cases/import-goods-from-catalog.use-case'
