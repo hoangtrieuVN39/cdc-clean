@@ -1,10 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { createPlatformApiClient } from '@/lib/infrastructure/platform-api'
-import { createQueryClient } from '@/lib/infrastructure/query-client'
-import { CustomsDeclaration } from '../../domain'
+import type { CustomsDeclarationEvent } from '../../application'
 import { CustomsDeclarationCache } from '../cache/customs-declaration.cache'
-import { CustomsDeclarationQueryOptions } from '../cache/customs-declaration.queries'
 import { HttpCustomsDeclarationRepository } from './http-customs-declaration.repository'
 
 const jsonResponse = (status: number, body: unknown) =>
@@ -43,14 +41,15 @@ const catalogPayload = (name: string) => ({
 })
 
 function setup(fetchImpl: (input: string, init?: RequestInit) => Promise<Response>) {
-  const queryClient = createQueryClient()
-  const cache = new CustomsDeclarationCache(queryClient)
+  let now = 0
+  const cache = new CustomsDeclarationCache({ now: () => now })
   const fetch = vi.fn(fetchImpl)
   const repo = new HttpCustomsDeclarationRepository(createPlatformApiClient({ basePath: 'https://platform.test', fetchImpl: fetch }), cache)
-  return { queryClient, cache, repo, fetch, queries: new CustomsDeclarationQueryOptions(repo, cache) }
+  const events: CustomsDeclarationEvent[] = []
+  repo.subscribe('ship-1', (event) => events.push(event))
+  const declarationReads = () => fetch.mock.calls.filter(([input, init]) => !init?.method && input.endsWith('/customs-declaration')).length
+  return { repo, fetch, events, declarationReads, advance: (ms: number) => (now += ms) }
 }
-
-afterEach(() => vi.useRealTimers())
 
 describe('HttpCustomsDeclarationRepository', () => {
   it('reads the declaration, goods and catalogue from their Platform endpoints', async () => {
@@ -71,36 +70,76 @@ describe('HttpCustomsDeclarationRepository', () => {
     ])
   })
 
+  it('shares one Platform call between reads of the same page and answers later ones from cache', async () => {
+    const { repo, fetch } = setup(async () => jsonResponse(200, goodsItemsPayload()))
+
+    await Promise.all([repo.listGoodsItems('ship-1', { limit: 50 }), repo.listGoodsItems('ship-1', { limit: 50 })])
+    await repo.listGoodsItems('ship-1', { limit: 50 })
+
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('writes a save through to the cache, so the next reads need no Platform call', async () => {
+    const { repo, events, fetch } = setup(async (input, init) => {
+      if (init?.method === 'PUT') return jsonResponse(200, { revision: '2' })
+      return jsonResponse(200, input.includes('/goods') ? goodsItemsPayload() : declarationPayload('1'))
+    })
+    await repo.getDeclaration('ship-1')
+    await repo.listGoodsItems('ship-1', { limit: 50 })
+    fetch.mockClear()
+
+    await repo.updateGoodsItems('ship-1', {
+      expectedRevision: '1',
+      items: [{ id: 'g-1', itemCode: 'AT-001', hsCode: '61091000', description: 'Áo mới' }],
+    })
+
+    expect((await repo.getDeclaration('ship-1')).revision).toBe('2')
+    expect((await repo.listGoodsItems('ship-1', { limit: 50 })).items[0].description).toBe('Áo mới')
+    expect(fetch.mock.calls.map(([, init]) => init?.method)).toEqual(['PUT'])
+    expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_UPDATED', 'CATALOG_INVALIDATED'])
+  })
+
   it.each([
     ['Platform fails', () => jsonResponse(503, { code: 'UNAVAILABLE' })],
     ['the network fails', () => Promise.reject(new TypeError('Failed to fetch'))],
   ])('invalidates the cached shipment when a write may have been applied but %s', async (_case, failWrite) => {
-    const { repo, cache, queryClient } = setup(async (_input, init) => (init?.method === 'PUT' ? failWrite() : jsonResponse(200, {})))
-    queryClient.setQueryData(cache.declarationKey('ship-1'), new CustomsDeclaration({ id: 'decl-1', shipmentId: 'ship-1', revision: '1' }))
+    const { repo, events, declarationReads } = setup(async (_input, init) =>
+      init?.method === 'PUT' ? failWrite() : jsonResponse(200, declarationPayload('1')),
+    )
+    await repo.getDeclaration('ship-1')
 
     await expect(repo.updateGoodsItems('ship-1', { expectedRevision: '1', items: [] })).rejects.toThrow()
-    expect(queryClient.getQueryState(cache.declarationKey('ship-1'))?.isInvalidated).toBe(true)
+
+    expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_INVALIDATED', 'CATALOG_INVALIDATED'])
+    await repo.getDeclaration('ship-1')
+    expect(declarationReads()).toBe(2)
   })
 
   it('keeps the cached shipment when Platform rejects the write outright', async () => {
-    const { repo, cache, queryClient } = setup(async () => jsonResponse(422, { code: 'INVALID', message: 'HS code is invalid' }))
-    queryClient.setQueryData(cache.declarationKey('ship-1'), new CustomsDeclaration({ id: 'decl-1', shipmentId: 'ship-1', revision: '1' }))
+    const { repo, events, declarationReads } = setup(async (_input, init) =>
+      init?.method === 'PUT'
+        ? jsonResponse(422, { code: 'INVALID', message: 'HS code is invalid' })
+        : jsonResponse(200, declarationPayload('1')),
+    )
+    await repo.getDeclaration('ship-1')
 
     await expect(repo.updateGoodsItems('ship-1', { expectedRevision: '1', items: [] })).rejects.toThrow('HS code is invalid')
-    expect(queryClient.getQueryState(cache.declarationKey('ship-1'))?.isInvalidated).toBe(false)
+
+    expect(events).toEqual([])
+    await repo.getDeclaration('ship-1')
+    expect(declarationReads()).toBe(1)
   })
 
   it('serves a catalogue page from cache for 30 seconds, then fetches it again', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] })
     let version = 0
-    const { queryClient, queries, fetch } = setup(async () => jsonResponse(200, catalogPayload(`Item v${++version}`)))
-    const catalog = () => queryClient.fetchInfiniteQuery(queries.catalog('ship-1', { limit: 50 }))
+    const { repo, fetch, advance } = setup(async () => jsonResponse(200, catalogPayload(`Item v${++version}`)))
+    const catalog = () => repo.listGoodsCatalog('ship-1', { limit: 50 })
 
-    expect((await catalog()).pages[0].items[0].name).toBe('Item v1')
-    vi.advanceTimersByTime(29_999)
-    expect((await catalog()).pages[0].items[0].name).toBe('Item v1')
-    vi.advanceTimersByTime(1)
-    expect((await catalog()).pages[0].items[0].name).toBe('Item v2')
+    expect((await catalog()).items[0].name).toBe('Item v1')
+    advance(30_000)
+    expect((await catalog()).items[0].name).toBe('Item v1')
+    advance(1)
+    expect((await catalog()).items[0].name).toBe('Item v2')
     expect(fetch).toHaveBeenCalledTimes(2)
   })
 })

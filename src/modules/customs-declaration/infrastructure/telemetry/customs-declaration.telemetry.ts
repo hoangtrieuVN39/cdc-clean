@@ -25,20 +25,22 @@ export class CustomsDeclarationTelemetry implements CustomsDeclarationTelemetryP
     this.capture('customs_goods_catalog_import_started', { requested_count: requestedCount, operation_id: operationId })
     return {
       succeeded: (counts) =>
-        this.capture('customs_goods_catalog_import_succeeded', {
-          requested_count: counts.requestedCount,
-          added_count: counts.addedCount,
-          skipped_count: counts.skippedCount,
-          not_found_count: counts.notFoundCount,
-          duration_ms: durationMs(),
-          operation_id: operationId,
-        }),
+        this.capture('customs_goods_catalog_import_succeeded',
+          {
+            requested_count: counts.requestedCount,
+            added_count: counts.addedCount,
+            skipped_count: counts.skippedCount,
+            not_found_count: counts.notFoundCount,
+            duration_ms: durationMs(),
+            operation_id: operationId,
+          }),
       failed: (errorCode) =>
-        this.capture('customs_goods_catalog_import_failed', {
-          error_code: errorCode,
-          duration_ms: durationMs(),
-          operation_id: operationId,
-        }),
+        this.capture('customs_goods_catalog_import_failed',
+          {
+            error_code: errorCode,
+            duration_ms: durationMs(),
+            operation_id: operationId,
+          }),
     }
   }
 

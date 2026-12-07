@@ -1,12 +1,23 @@
-import type { CursorQueryDescriptor } from '@/lib/query'
+import type { GoodsCatalogPage, GoodsCatalogPageRequest } from '../dto/goods-catalog.dto'
+import type { CustomsDeclarationEventListener } from '../ports/customs-declaration-events.port'
+import type { GoodsCatalogRepository } from '../ports/goods-catalog.repository'
 
-import type { GoodsCatalogPage } from '../dto/goods-catalog.dto'
-import type { CustomsDeclarationQueries, GoodsCatalogQuery } from '../ports/customs-declaration-queries.port'
-
+/** The import dialog's catalogue search. Screens subscribe to learn when to read again. */
 export class GoodsCatalogService {
-  constructor(private readonly queries: Pick<CustomsDeclarationQueries, 'catalog'>) {}
+  constructor(private readonly repository: Pick<GoodsCatalogRepository, 'listGoodsCatalog' | 'refreshGoodsCatalog' | 'subscribe'>) { }
 
-  catalogQuery(shipmentId: string, query: GoodsCatalogQuery): CursorQueryDescriptor<GoodsCatalogPage> {
-    return this.queries.catalog(shipmentId, query)
+  /** One page of the catalogue; blank search text lists everything, so it shares that page's cache. */
+  listCatalog(shipmentId: string, query: GoodsCatalogPageRequest, signal?: AbortSignal): Promise<GoodsCatalogPage> {
+    const q = query.q?.trim() || undefined
+    return this.repository.listGoodsCatalog(shipmentId, { q, cursor: query.cursor, limit: query.limit }, signal)
+  }
+
+  /** The user asked for the catalogue again: the next read reaches Platform, and subscribers read it. */
+  refresh(shipmentId: string): void {
+    this.repository.refreshGoodsCatalog(shipmentId)
+  }
+
+  subscribe(shipmentId: string, listener: CustomsDeclarationEventListener): () => void {
+    return this.repository.subscribe(shipmentId, listener)
   }
 }

@@ -20,10 +20,11 @@ export function toGoodsImportResponse(dto: GoodsImportResponseDTO): GoodsImportR
     customsDeclaration: toCustomsDeclaration(dto),
     requested: catalogImport.requested,
     added: catalogImport.added,
-    skippedDuplicates: catalogImport.skippedDuplicates.map((d) => ({
-      ...d,
-      matchedGoodsItemIds: [...d.matchedGoodsItemIds],
-    })),
+    skippedDuplicates: catalogImport.skippedDuplicates.map(
+      (d) => ({
+        ...d,
+        matchedGoodsItemIds: [...d.matchedGoodsItemIds],
+      })),
     notFound: [...catalogImport.notFound],
     droppedFields: catalogImport.droppedFields.map((f) => ({ ...f })),
   }

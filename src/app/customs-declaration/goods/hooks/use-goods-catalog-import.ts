@@ -1,9 +1,8 @@
-import { useInfiniteQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import type { GoodsCatalogItem, GoodsCatalogService, ImportGoodsFromCatalogUseCase } from '@/modules/customs-declaration'
+import { useCursorPages } from '@/shared/hooks/use-cursor-pages'
 import { useDebouncedValue } from '@/shared/hooks/use-debounced-value'
-import { isSuccess } from '@/shared/services/result'
 import { useT } from '@/app/customs-declaration/i18n/i18n'
 import {
   absorbCatalogItems,
@@ -22,8 +21,6 @@ import {
 
 const SEARCH_DEBOUNCE_MS = 300
 const PAGE_SIZE = 50
-
-export type GoodsCatalogSubmitResult = GoodsImportEffect & { imported: boolean }
 
 export interface GoodsCatalogImportState {
   /** First page of the current search; never on "Đã chọn", which lists rows already loaded. */
@@ -48,13 +45,16 @@ export interface GoodsCatalogImportState {
   importing: boolean
   /** True once a declaration revision is loaded, at least one item is selected, and no import is in flight. */
   canImport: boolean
-  /** Imports the selection; `imported` says whether the declaration changed. */
-  submit: () => Promise<GoodsCatalogSubmitResult>
+  /** Imports the selection and returns the outcome for the dialog. */
+  submit: () => Promise<GoodsImportEffect>
 }
 
-/** HOOK: state of the "Nhập danh sách hàng hóa" dialog. The catalogue is searched by Platform and loaded page by page. */
+/**
+ * HOOK: state of the "Nhập danh sách hàng hóa" dialog. The catalogue is searched by Platform and loaded
+ * page by page; when the repository says its markers may have moved, the search loads again.
+ */
 export function useGoodsCatalogImport(
-  goodsCatalogService: Pick<GoodsCatalogService, 'catalogQuery'>,
+  goodsCatalogService: Pick<GoodsCatalogService, 'listCatalog' | 'refresh' | 'subscribe'>,
   importGoods: Pick<ImportGoodsFromCatalogUseCase, 'execute'>,
   shipmentId: string,
   expectedRevision: string | null,
@@ -69,21 +69,30 @@ export function useGoodsCatalogImport(
   const debouncedSearch = useDebouncedValue(search, SEARCH_DEBOUNCE_MS)
   const query = debouncedSearch.trim()
 
-  const catalog = useInfiniteQuery(
-    useMemo(() => goodsCatalogService.catalogQuery(shipmentId, { q: query, limit: PAGE_SIZE }), [goodsCatalogService, shipmentId, query]),
+  const catalog = useCursorPages(
+    JSON.stringify([shipmentId, query]),
+    useCallback(
+      (cursor: string | undefined, signal: AbortSignal) =>
+        goodsCatalogService.listCatalog(shipmentId, { q: query, cursor, limit: PAGE_SIZE }, signal),
+      [goodsCatalogService, shipmentId, query],
+    ),
   )
-  const catalogItems = useMemo(() => catalog.data?.pages.flatMap((page) => page.items) ?? [], [catalog.data])
+  const catalogItems = catalog.items
+  const { loadMore, reset } = catalog
 
+  // The repository decides what a refresh drops and says so; the reset below answers that one event.
+  const reload = useCallback(() => goodsCatalogService.refresh(shipmentId), [goodsCatalogService, shipmentId])
+
+  useEffect(
+    () => goodsCatalogService.subscribe(shipmentId, (event) => {
+      if (event === 'CATALOG_INVALIDATED') reset()
+    }),
+    [goodsCatalogService, shipmentId, reset],
+  )
   // Pre-check rows already in the declaration as pages land; absorbing a row twice changes nothing.
   useEffect(() => {
     if (catalogItems.length > 0) setSelection((current) => absorbCatalogItems(current, catalogItems))
   }, [catalogItems])
-
-  const { hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage, refetch } = catalog
-  const loadMore = useCallback(() => {
-    if (hasNextPage && !isFetchingNextPage) void fetchNextPage()
-  }, [hasNextPage, isFetchingNextPage, fetchNextPage])
-  const reload = useCallback(() => void refetch(), [refetch])
 
   useEffect(() => () => importController.current?.abort(), [])
 
@@ -94,9 +103,9 @@ export function useGoodsCatalogImport(
 
   const { selectedIds } = selection
   const normalizedRevision = expectedRevision?.trim() || null
-  const submit = useCallback(async (): Promise<GoodsCatalogSubmitResult> => {
+  const submit = useCallback(async (): Promise<GoodsImportEffect> => {
     if (normalizedRevision === null) {
-      return { toast: null, close: false, reloadCatalog: false, imported: false }
+      return { toast: null, close: false }
     }
     const controller = new AbortController()
     importController.current = controller
@@ -114,18 +123,18 @@ export function useGoodsCatalogImport(
     } finally {
       setImporting(false)
     }
-    return { ...goodsImportEffect(outcome, t), imported: isSuccess(outcome) }
+    return goodsImportEffect(outcome, t)
   }, [importGoods, shipmentId, normalizedRevision, selectedIds, t])
 
   const toggleSelected = useCallback((id: string) => setSelection((current) => toggleId(current, id)), [])
   const toggleAll = useCallback((ids: string[]) => setSelection((current) => toggleAllIds(current, ids)), [])
 
   return {
-    loading: activeTab !== 'SELECTED' && catalog.isPending,
-    loadError: catalog.data === undefined ? catalog.error : null,
-    loadingMore: isFetchingNextPage,
-    loadMoreError: isFetchNextPageError ? catalog.error : null,
-    hasMore: activeTab !== 'SELECTED' && hasNextPage && !isFetchNextPageError,
+    loading: activeTab !== 'SELECTED' && catalog.loading,
+    loadError: catalog.error,
+    loadingMore: catalog.loadingMore,
+    loadMoreError: catalog.loadMoreError,
+    hasMore: activeTab !== 'SELECTED' && catalog.hasMore,
     loadMore,
     reload,
     search,

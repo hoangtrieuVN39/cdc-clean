@@ -52,6 +52,8 @@ function setup() {
   const tick = (ms: number) => act(async () => void vi.advanceTimersByTime(ms))
   /** The cache tells the screen about the write. */
   const syncCache = () => act(() => hook.rerender((loaded = written)))
+  /** Only one of the two reads reaches the screen: declaration and goods load independently. */
+  const syncPart = (part: keyof Loaded) => act(() => hook.rerender((loaded = { ...loaded, [part]: written[part] })))
   /** Platform answers request `index`, and the cache then reaches the screen. */
   const settle = async (index: number, revision: string) => {
     await act(async () => answer[index](revision))
@@ -61,7 +63,7 @@ function setup() {
   const loadFromServer = (next: Loaded) => act(() => hook.rerender((loaded = written = next)))
   const current = () => loaded
 
-  return { result: hook.result, requests, fail, onFailure, tick, settle, syncCache, loadFromServer, current, answer }
+  return { result: hook.result, requests, fail, onFailure, tick, settle, syncCache, syncPart, loadFromServer, current, answer }
 }
 
 describe('useGoodsEdit auto-save', () => {
@@ -161,6 +163,22 @@ describe('useGoodsEdit auto-save', () => {
     expect(result.current.status).toBe('saved')
     await tick(AUTOSAVE_DEBOUNCE_MS)
     expect(requests).toHaveLength(1)
+  })
+
+  it.each(['revision', 'items'] as const)('keeps a revert when %s reaches the screen before the other read', async (first) => {
+    const { result, requests, answer, tick, syncPart, current } = setup()
+    act(() => result.current.setField(item, 'description', 'A'))
+    await tick(AUTOSAVE_DEBOUNCE_MS)
+    act(() => result.current.setField(item, 'description', 'Áo thun'))
+    await act(async () => answer[0]('2'))
+
+    syncPart(first)
+    expect(result.current.valueOf(current().items[0], 'description')).toBe('Áo thun')
+    syncPart(first === 'revision' ? 'items' : 'revision')
+    await tick(AUTOSAVE_DEBOUNCE_MS)
+    expect(requests).toHaveLength(2)
+    expect(requests[1]).toMatchObject({ expectedRevision: '2', items: [{ id: 'g1', description: 'Áo thun' }] })
+    expect(result.current.valueOf(current().items[0], 'description')).toBe('Áo thun')
   })
 
   it('drops the drafts when the declaration changes from elsewhere', async () => {

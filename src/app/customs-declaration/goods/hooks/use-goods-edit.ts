@@ -70,13 +70,17 @@ export function useGoodsEdit(
     setDrafts(next)
   }, [])
 
-  // The cache now shows the save: drop the drafts it covered. Text typed meanwhile still differs, so it stays.
-  const finishSave = useCallback(() => {
-    inFlight.current = null
-    setSaving(false)
-    setResult('saved')
-    commitDrafts(pruneUnchangedDrafts(draftsRef.current, itemsRef.current))
-  }, [commitDrafts])
+  // The cache now shows the save: drop the drafts it covered. Text typed meanwhile still differs from what the
+  // save wrote, so it stays, even when the rows have not caught up with the new revision yet.
+  const finishSave = useCallback(
+    (save: SaveInFlight) => {
+      inFlight.current = null
+      setSaving(false)
+      setResult('saved')
+      commitDrafts(pruneUnchangedDrafts(draftsRef.current, itemsRef.current, save.sent))
+    },
+    [commitDrafts],
+  )
 
   // A new revision is either our save reaching the cache, or a change from elsewhere (first load, import,
   // reload, conflict), which starts over from the server's rows.
@@ -84,7 +88,7 @@ export function useGoodsEdit(
     const save = inFlight.current
     if (save?.savedRevision === null) return
     if (save) {
-      finishSave()
+      finishSave(save)
       if (revision === save.savedRevision) return
     }
     commitDrafts(EMPTY_DRAFTS)
@@ -117,19 +121,24 @@ export function useGoodsEdit(
         save.controller.signal,
       )
 
-      inFlight.current = { ...save, savedRevision: response.revision }
+      const confirmed = { ...save, savedRevision: response.revision }
+      inFlight.current = confirmed
       // Usually the cache reaches the screen a tick later (see the revision effect); it may already have.
-      if (revisionRef.current === response.revision) finishSave()
+      if (revisionRef.current === response.revision) finishSave(confirmed)
     } catch (error) {
       inFlight.current = null
       setSaving(false)
 
-      const pruned = pruneUnchangedDrafts(draftsRef.current, itemsRef.current)
-      if (pruned !== draftsRef.current) commitDrafts(pruned)
-
       const effect = goodsUpdateFailureEffect(error, t)
-      if (effect.failed) setResult('failed')
-      if (effect.toast || effect.reload) onFailureRef.current(effect)
+      if (effect.status === 'conflict') {
+        commitDrafts(EMPTY_DRAFTS)
+        setResult(null)
+      } else {
+        const pruned = pruneUnchangedDrafts(draftsRef.current, itemsRef.current)
+        if (pruned !== draftsRef.current) commitDrafts(pruned)
+        if (effect.status === 'failed') setResult('failed')
+      }
+      if (effect.toast) onFailureRef.current(effect)
     }
   }, [customsDeclarationService, shipmentId, t, commitDrafts, finishSave])
 
@@ -145,7 +154,6 @@ export function useGoodsEdit(
 
   const changedCount = useMemo(() => changedItems(items, drafts).length, [items, drafts])
   const invalid = useMemo(() => hasInvalidDraft(items, drafts), [items, drafts])
-
   const { status, hasUnsaved } = getGoodsSaveStatus(saving, result, invalid, changedCount)
 
   // Closing the tab mid-wait can lose text: only a warning, the save itself cannot be guaranteed there.

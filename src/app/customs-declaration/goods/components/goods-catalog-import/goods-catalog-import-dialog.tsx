@@ -1,5 +1,6 @@
 'use client'
 
+import { useService } from '@logiup/frontend-core/react'
 import { PackageOpen, X } from '@logiup/icons'
 import {
   DataTable,
@@ -13,14 +14,15 @@ import {
   EmptyTitle,
   Spinner,
   TooltipProvider,
+  toast,
 } from '@logiup/ui'
 import { useMemo, useState } from 'react'
 
-import type { GoodsCatalogItem } from '@/modules/customs-declaration'
+import { GOODS_CATALOG_SERVICE, IMPORT_GOODS_FROM_CATALOG_USE_CASE } from '@/modules/customs-declaration'
 import { ConfirmDialog } from '@/shared/ui/confirm-dialog'
 import { COLOR } from '@/shared/ui/design-tokens'
 import { useT } from '@/app/customs-declaration/i18n/i18n'
-import type { GoodsCatalogTab } from '../../model/goods-catalog-selection'
+import { useGoodsCatalogImport } from '../../hooks/use-goods-catalog-import'
 
 import { goodsCatalogColumns } from './goods-catalog-columns'
 import { GoodsCatalogImportToolbar } from './goods-catalog-import-toolbar'
@@ -32,38 +34,33 @@ const SECONDARY_BUTTON_CLASS =
 const PRIMARY_BUTTON_CLASS =
   'flex h-8 w-[80px] cursor-pointer items-center justify-center gap-[7px] rounded-[6px] text-[13px] font-semibold text-white hover:brightness-110 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-60'
 
-export interface GoodsCatalogImportDialogProps {
-  loading: boolean
-  loadError: unknown
-  loadingMore: boolean
-  loadMoreError: unknown
-  hasMore: boolean
-  search: string
-  activeTab: GoodsCatalogTab
-  visibleItems: GoodsCatalogItem[]
-  selectedIds: ReadonlySet<string>
-  hasUnsavedChanges: boolean
-  importing: boolean
-  canImport: boolean
-  onSearchChange: (value: string) => void
-  onTabChange: (tab: GoodsCatalogTab) => void
-  onToggle: (id: string) => void
-  onToggleAll: (ids: string[]) => void
-  onReload: () => void
-  onLoadMore: () => void
-  onImport: () => void
+interface GoodsCatalogImportDialogProps {
+  shipmentId: string
+  expectedRevision: string | null
   onClose: () => void
 }
 
 /** "Nhập danh sách hàng hóa": search, three tabs and a checkbox table over the goods catalogue. */
-export function GoodsCatalogImportDialog(props: GoodsCatalogImportDialogProps) {
+export function GoodsCatalogImportDialog({ shipmentId, expectedRevision, onClose }: GoodsCatalogImportDialogProps) {
   const t = useT()
-  const { loading, loadError, activeTab, visibleItems, selectedIds, importing } = props
+  const catalog = useGoodsCatalogImport(
+    useService(GOODS_CATALOG_SERVICE),
+    useService(IMPORT_GOODS_FROM_CATALOG_USE_CASE),
+    shipmentId,
+    expectedRevision,
+  )
+  const { loading, loadError, activeTab, visibleItems, selectedIds, importing, toggleSelected, toggleAll } = catalog
   const [confirmingDiscard, setConfirmingDiscard] = useState(false)
 
   const requestClose = () => {
-    if (props.hasUnsavedChanges && !importing) setConfirmingDiscard(true)
-    else props.onClose()
+    if (catalog.hasUnsavedChanges && !importing) setConfirmingDiscard(true)
+    else onClose()
+  }
+
+  const handleImport = async () => {
+    const effect = await catalog.submit()
+    if (effect.toast) toast[effect.toast.tone](effect.toast.message)
+    if (effect.close) onClose()
   }
 
   const columns = useMemo(
@@ -73,10 +70,10 @@ export function GoodsCatalogImportDialog(props: GoodsCatalogImportDialogProps) {
         activeTab,
         visibleItems,
         selectedIds,
-        onToggle: props.onToggle,
-        onToggleAll: props.onToggleAll,
+        onToggle: toggleSelected,
+        onToggleAll: toggleAll,
       }),
-    [t, activeTab, visibleItems, selectedIds, props.onToggle, props.onToggleAll],
+    [t, activeTab, visibleItems, selectedIds, toggleSelected, toggleAll],
   )
 
   return (
@@ -108,12 +105,12 @@ export function GoodsCatalogImportDialog(props: GoodsCatalogImportDialogProps) {
           <div className="flex min-h-0 flex-1 flex-col bg-card px-3 pt-4">
             <div className="flex min-h-0 flex-1 flex-col gap-3 bg-muted">
               <GoodsCatalogImportToolbar
-                search={props.search}
-                onSearchChange={props.onSearchChange}
+                search={catalog.search}
+                onSearchChange={catalog.setSearch}
                 activeTab={activeTab}
-                onTabChange={props.onTabChange}
+                onTabChange={catalog.setActiveTab}
                 loading={loading}
-                onReload={props.onReload}
+                onReload={catalog.reload}
               />
               {loadError !== null && loadError !== undefined ? (
                 <div
@@ -124,7 +121,7 @@ export function GoodsCatalogImportDialog(props: GoodsCatalogImportDialogProps) {
                   <p className="text-sm">{t('goodsImportLoadFailed')}</p>
                   <button
                     type="button"
-                    onClick={props.onReload}
+                    onClick={catalog.reload}
                     className="cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-bold"
                     style={{ borderColor: COLOR.orange }}
                   >
@@ -143,9 +140,9 @@ export function GoodsCatalogImportDialog(props: GoodsCatalogImportDialogProps) {
                       loading={loading}
                       skeletonRowCount={10}
                       estimatedRowHeight={58}
-                      hasMore={props.hasMore}
-                      isLoadingMore={props.loadingMore}
-                      onEndReached={props.onLoadMore}
+                      hasMore={catalog.hasMore}
+                      isLoadingMore={catalog.loadingMore}
+                      onEndReached={catalog.loadMore}
                       loadingMoreLabel={t('goodsLoadingMore')}
                       rowClassName={() => ROW_CLASS}
                       headerRowStyle={HEADER_ROW_STYLE}
@@ -164,8 +161,8 @@ export function GoodsCatalogImportDialog(props: GoodsCatalogImportDialogProps) {
                       }
                     />
                   </div>
-                  {props.loadMoreError !== null && props.loadMoreError !== undefined && (
-                    <LoadMoreError onRetry={props.onLoadMore} />
+                  {catalog.loadMoreError !== null && catalog.loadMoreError !== undefined && (
+                    <LoadMoreError onRetry={catalog.loadMore} />
                   )}
                 </TooltipProvider>
               )}
@@ -184,8 +181,8 @@ export function GoodsCatalogImportDialog(props: GoodsCatalogImportDialogProps) {
             </button>
             <button
               type="button"
-              onClick={props.onImport}
-              disabled={!props.canImport}
+              onClick={() => void handleImport()}
+              disabled={!catalog.canImport}
               className={PRIMARY_BUTTON_CLASS}
               style={{ backgroundColor: COLOR.tableHeader }}
             >
@@ -210,7 +207,7 @@ export function GoodsCatalogImportDialog(props: GoodsCatalogImportDialogProps) {
         cancelLabel={t('goodsImportUnsavedKeep')}
         onConfirm={() => {
           setConfirmingDiscard(false)
-          props.onClose()
+          onClose()
         }}
         onCancel={() => setConfirmingDiscard(false)}
       />

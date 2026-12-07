@@ -85,9 +85,14 @@ export function sendableInputs(items: readonly GoodsItem[], drafts: GoodsDrafts)
 
 /**
  * Drops draft fields that already match the rows as the server holds them: after a save reaches the cache,
- * or a revert typed while a save that then failed was in flight. Returns `drafts` itself when nothing matched.
+ * or a revert typed while a save that then failed was in flight. `saved` are rows a confirmed save wrote: they
+ * stand for the server's value even while `items` still show the old rows. Returns `drafts` itself when nothing matched.
  */
-export function pruneUnchangedDrafts(drafts: GoodsDrafts, items: readonly GoodsItem[]): GoodsDrafts {
+export function pruneUnchangedDrafts(
+  drafts: GoodsDrafts,
+  items: readonly GoodsItem[],
+  saved?: ReadonlyMap<string, UpdateGoodsItemInput>,
+): GoodsDrafts {
   if (drafts.size === 0) return drafts
   const byId = new Map(items.map((item) => [item.id, item]))
   let changed = false
@@ -95,12 +100,13 @@ export function pruneUnchangedDrafts(drafts: GoodsDrafts, items: readonly GoodsI
   for (const [id, fields] of drafts) {
     const item = byId.get(id)
     if (!item) continue
+    const server = saved?.get(id) ?? item
 
     const remaining = { ...fields }
     
     for (const field of EDITABLE_FIELDS) {
       const value = remaining[field]
-      if (value !== undefined && normalizeGoodsItemEditValue(value) === normalizeGoodsItemEditValue(savedValue(item, field))) {
+      if (value !== undefined && normalizeGoodsItemEditValue(value) === normalizeGoodsItemEditValue(server[field] ?? '')) {
         delete remaining[field]
         changed = true
       }

@@ -8,24 +8,22 @@ import { goodsUpdateFailureEffect } from './goods-update-effect'
 const t = createTranslator()
 
 describe('goodsUpdateFailureEffect', () => {
-  it('reloads on a revision conflict', () => {
+  it('distinguishes a revision conflict from a retryable save failure', () => {
     expect(goodsUpdateFailureEffect(new CustomsDeclarationRevisionConflictError(), t)).toMatchObject({
       toast: { tone: 'error' },
-      reload: true,
-      failed: false,
+      status: 'conflict',
     })
   })
 
   it('keeps the drafts and offers a retry on a validation or unknown error', () => {
     expect(goodsUpdateFailureEffect(new CustomsDeclarationValidationError('HS sai'), t)).toEqual({
       toast: { tone: 'error', message: 'Dữ liệu không hợp lệ: HS sai' },
-      reload: false,
-      failed: true,
+      status: 'failed',
     })
-    expect(goodsUpdateFailureEffect(new Error('boom'), t)).toMatchObject({ reload: false, failed: true })
+    expect(goodsUpdateFailureEffect(new Error('boom'), t)).toMatchObject({ status: 'failed' })
   })
 
   it('stays silent for an aborted request', () => {
-    expect(goodsUpdateFailureEffect(new DOMException('aborted', 'AbortError'), t)).toEqual({ toast: null, reload: false, failed: false })
+    expect(goodsUpdateFailureEffect(new DOMException('aborted', 'AbortError'), t)).toEqual({ toast: null, status: 'cancelled' })
   })
 })

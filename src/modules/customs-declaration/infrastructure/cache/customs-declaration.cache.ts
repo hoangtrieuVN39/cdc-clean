@@ -1,15 +1,22 @@
-import {
-  mapInfinitePages,
-  updateAfterWrite,
-  type InfiniteData,
-  type QueryClient,
-  type QueryKey,
-} from '@/lib/infrastructure/query-client'
+import type { Clock } from '@/lib/infrastructure/clock'
+import { EventEmitter } from '@/lib/infrastructure/event-emitter'
+import { ReadCache, type CacheLoad, type ReadPolicy } from '@/lib/infrastructure/read-cache'
 
-import type { GoodsCatalogQuery, GoodsItemPage, UpdateGoodsItemInput } from '../../application'
+import type {
+  CustomsDeclarationEvent,
+  CustomsDeclarationEventListener,
+  GoodsCatalogPage,
+  GoodsCatalogPageRequest,
+  GoodsItemPage,
+  GoodsItemPageRequest,
+  UpdateGoodsItemInput,
+} from '../../application'
 import { CustomsDeclaration, GoodsItem } from '../../domain'
 
-type GoodsItemPages = InfiniteData<GoodsItemPage, string | undefined>
+/** A read result answers the next reads for this long; the catalogue changes rarely but is searched often. */
+const DECLARATION_POLICY: ReadPolicy = { freshMs: 60_000 }
+const GOODS_ITEMS_POLICY: ReadPolicy = { freshMs: 60_000 }
+const CATALOG_POLICY: ReadPolicy = { freshMs: 30_000 }
 
 const ROOT = 'customs-declaration'
 
@@ -30,63 +37,124 @@ function patchItems(items: GoodsItem[], updates: ReadonlyMap<string, UpdateGoods
 }
 
 /**
- * The customs-declaration slice of the app's `QueryClient`: its keys, and how each write keeps the
- * cache in step. HTTP and mock repositories share it, so both behave the same.
- *
- * Each write result goes in through `updateAfterWrite`, so a shipment read that left the server
- * before the write cannot replace it.
+ * The customs-declaration slice of the read cache: its keys, how long each read stays fresh, how each
+ * write keeps it in step, and which events tell screens to read again. HTTP and mock repositories share
+ * it, so both behave the same. A read that left the server before a write never replaces what the
+ * write cached (see `ReadCache`).
  */
 export class CustomsDeclarationCache {
-  constructor(private readonly client: QueryClient) {}
+  private readonly events = new EventEmitter<CustomsDeclarationEvent>()
+  /**
+   * Declaration id of each shipment read so far. A save answers only with the new revision; with the id
+   * it can still be cached after the read entry expired, so the screen sees the save without a new read.
+   */
+  private readonly declarationIds = new Map<string, string>()
 
-  shipmentKey(shipmentId: string): QueryKey {
-    return [ROOT, shipmentId]
+  constructor(
+    clock: Clock,
+    private readonly store: ReadCache = new ReadCache(clock),
+  ) {}
+
+  // --- Keys ---
+
+  /** Every key of one shipment starts with this; the id is encoded so no shipment's prefix covers another's. */
+  shipmentPrefix(shipmentId: string): string {
+    return `${ROOT}:${encodeURIComponent(shipmentId)}:`
   }
 
-  declarationKey(shipmentId: string): QueryKey {
-    return [ROOT, shipmentId, 'declaration']
+  declarationKey(shipmentId: string): string {
+    return `${this.shipmentPrefix(shipmentId)}declaration`
   }
 
-  goodsItemsKey(shipmentId: string, pageSize?: number): QueryKey {
-    const key = [ROOT, shipmentId, 'goods-items']
-    return pageSize === undefined ? key : [...key, pageSize]
+  goodsItemsKey(shipmentId: string, request?: GoodsItemPageRequest): string {
+    return `${this.goodsItemsPrefix(shipmentId)}${JSON.stringify([request?.cursor ?? null, request?.limit ?? null])}`
   }
 
-  catalogKey(shipmentId: string, query?: GoodsCatalogQuery): QueryKey {
-    const key = [ROOT, shipmentId, 'goods-catalog']
-    return query === undefined ? key : [...key, { q: query.q ?? '', limit: query.limit }]
+  catalogKey(shipmentId: string, request?: GoodsCatalogPageRequest): string {
+    return `${this.catalogPrefix(shipmentId)}${JSON.stringify([request?.q ?? null, request?.cursor ?? null, request?.limit ?? null])}`
   }
+
+  private goodsItemsPrefix(shipmentId: string): string {
+    return `${this.shipmentPrefix(shipmentId)}goods-items:`
+  }
+
+  private catalogPrefix(shipmentId: string): string {
+    return `${this.shipmentPrefix(shipmentId)}goods-catalog:`
+  }
+
+  // --- Reads ---
+
+  readDeclaration(shipmentId: string, load: CacheLoad<CustomsDeclaration>, signal?: AbortSignal): Promise<CustomsDeclaration> {
+    const remember: CacheLoad<CustomsDeclaration> = async (loadSignal) => {
+      const declaration = await load(loadSignal)
+      this.declarationIds.set(shipmentId, declaration.id)
+      return declaration
+    }
+    return this.store.read(this.declarationKey(shipmentId), remember, DECLARATION_POLICY, signal)
+  }
+
+  readGoodsItems(
+    shipmentId: string,
+    request: GoodsItemPageRequest | undefined,
+    load: CacheLoad<GoodsItemPage>,
+    signal?: AbortSignal,
+  ): Promise<GoodsItemPage> {
+    return this.store.read(this.goodsItemsKey(shipmentId, request), load, GOODS_ITEMS_POLICY, signal)
+  }
+
+  readCatalog(
+    shipmentId: string,
+    request: GoodsCatalogPageRequest | undefined,
+    load: CacheLoad<GoodsCatalogPage>,
+    signal?: AbortSignal,
+  ): Promise<GoodsCatalogPage> {
+    return this.store.read(this.catalogKey(shipmentId, request), load, CATALOG_POLICY, signal)
+  }
+
+  // --- Writes ---
 
   /** Writes the new revision and edited rows into the cache; the catalogue's markers may have moved. */
-  async applyGoodsItemsUpdate(shipmentId: string, revision: string, items: readonly UpdateGoodsItemInput[]): Promise<void> {
+  applyGoodsItemsUpdate(shipmentId: string, revision: string, items: readonly UpdateGoodsItemInput[]): void {
     const updates = new Map(items.map((item) => [item.id, item]))
-    await updateAfterWrite(this.client, this.shipmentKey(shipmentId), () => {
-      this.setRevision(shipmentId, revision)
-      this.client.setQueriesData<GoodsItemPages>({ queryKey: this.goodsItemsKey(shipmentId) }, (data) =>
-        mapInfinitePages(data, (page) => ({ ...page, items: patchItems(page.items, updates) })),
-      )
+    const declarationId = this.declarationIds.get(shipmentId)
+    if (declarationId === undefined) this.store.clear(this.declarationKey(shipmentId))
+    else this.store.set(this.declarationKey(shipmentId), new CustomsDeclaration({ id: declarationId, shipmentId, revision }), DECLARATION_POLICY)
+    this.store.updateByPrefix<GoodsItemPage>(this.goodsItemsPrefix(shipmentId), (page) => {
+      const patched = patchItems(page.items, updates)
+      return patched === page.items ? page : { ...page, items: patched }
     })
-    void this.client.invalidateQueries({ queryKey: this.catalogKey(shipmentId) })
+    this.store.clear(this.catalogPrefix(shipmentId))
+    this.emit(shipmentId, ['DECLARATION_UPDATED', 'GOODS_ITEMS_UPDATED', 'CATALOG_INVALIDATED'])
   }
 
   /** Caches the declaration an import returned; the goods list and catalogue must be read again. */
-  async applyCatalogImport(shipmentId: string, declaration: CustomsDeclaration): Promise<void> {
-    await updateAfterWrite(this.client, this.shipmentKey(shipmentId), () =>
-      this.client.setQueryData(this.declarationKey(shipmentId), declaration),
-    )
-    void this.client.invalidateQueries({ queryKey: this.goodsItemsKey(shipmentId) })
-    void this.client.invalidateQueries({ queryKey: this.catalogKey(shipmentId) })
+  applyCatalogImport(shipmentId: string, declaration: CustomsDeclaration): void {
+    this.declarationIds.set(shipmentId, declaration.id)
+    this.store.set(this.declarationKey(shipmentId), declaration, DECLARATION_POLICY)
+    this.store.clear(this.goodsItemsPrefix(shipmentId))
+    this.store.clear(this.catalogPrefix(shipmentId))
+    this.emit(shipmentId, ['DECLARATION_UPDATED', 'GOODS_ITEMS_INVALIDATED', 'CATALOG_INVALIDATED'])
   }
 
-  /** Nothing cached for the shipment can be trusted any more: screens showing it refetch. */
+  /** Nothing cached for the shipment can be trusted any more: screens showing it read it again. */
   invalidateShipment(shipmentId: string): void {
-    void this.client.invalidateQueries({ queryKey: this.shipmentKey(shipmentId) })
+    this.store.clear(this.shipmentPrefix(shipmentId))
+    this.emit(shipmentId, ['DECLARATION_UPDATED', 'GOODS_ITEMS_INVALIDATED', 'CATALOG_INVALIDATED'])
   }
 
-  private setRevision(shipmentId: string, revision: string): void {
-    this.client.setQueryData<CustomsDeclaration>(
-      this.declarationKey(shipmentId),
-      (current) => current && new CustomsDeclaration({ id: current.id, shipmentId: current.shipmentId, revision }),
-    )
+  /** The cached catalogue pages are dropped, so the next read goes to the source; screens showing it read again. */
+  invalidateCatalog(shipmentId: string): void {
+    this.store.clear(this.catalogPrefix(shipmentId))
+    this.emit(shipmentId, ['CATALOG_INVALIDATED'])
+  }
+
+  // --- Events ---
+
+  subscribe(shipmentId: string, listener: CustomsDeclarationEventListener): () => void {
+    return this.events.subscribe(shipmentId, listener)
+  }
+
+  private emit(shipmentId: string, events: readonly CustomsDeclarationEvent[]): void {
+    for (const event of events) this.events.emit(shipmentId, event)
   }
 }

@@ -1,7 +1,8 @@
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
-import { useCallback, useMemo } from 'react'
+import { useCallback, useEffect } from 'react'
 
 import type { CustomsDeclaration, CustomsDeclarationService, GoodsItem } from '@/modules/customs-declaration'
+import { useAsyncValue } from '@/shared/hooks/use-async-value'
+import { useCursorPages } from '@/shared/hooks/use-cursor-pages'
 
 export interface GoodsItemsState {
   declaration: CustomsDeclaration | null
@@ -19,42 +20,52 @@ export interface GoodsItemsState {
 }
 
 /**
- * HOOK: the declaration and its goods rows, read from the app's server-state cache. Saves and imports
- * update that cache in the repositories, so this hook only subscribes.
+ * HOOK: the declaration and its goods rows. Reads go through the service, whose repository caches them;
+ * saves and imports keep that cache in step and publish an event, on which this hook reads again.
  */
 export function useGoodsItems(
-  service: Pick<CustomsDeclarationService, 'declarationQuery' | 'goodsItemsQuery'>,
+  service: Pick<CustomsDeclarationService, 'getDeclaration' | 'listGoodsItems' | 'subscribe'>,
   shipmentId: string,
 ): GoodsItemsState {
-  const declaration = useQuery(useMemo(() => service.declarationQuery(shipmentId), [service, shipmentId]))
-  const goods = useInfiniteQuery(useMemo(() => service.goodsItemsQuery(shipmentId), [service, shipmentId]))
+  const declaration = useAsyncValue(
+    shipmentId,
+    useCallback((signal: AbortSignal) => service.getDeclaration(shipmentId, signal), [service, shipmentId]),
+  )
+  const goods = useCursorPages(
+    shipmentId,
+    useCallback(
+      (cursor: string | undefined, signal: AbortSignal) => service.listGoodsItems(shipmentId, cursor, signal),
+      [service, shipmentId],
+    ),
+  )
 
-  const items = useMemo(() => goods.data?.pages.flatMap((page) => page.items) ?? [], [goods.data])
-  const { hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage } = goods
+  const reloadDeclaration = declaration.reload
+  const { reread: rereadGoods, reset: resetGoods } = goods
 
-  const refetchDeclaration = declaration.refetch
-  const refetchGoods = goods.refetch
-
-  const loadMore = useCallback(() => {
-    if (hasNextPage && !isFetchingNextPage) void fetchNextPage()
-  }, [hasNextPage, isFetchingNextPage, fetchNextPage])
+  useEffect(
+    () =>
+      service.subscribe(shipmentId, (event) => {
+        if (event === 'DECLARATION_UPDATED') reloadDeclaration()
+        else if (event === 'GOODS_ITEMS_UPDATED') rereadGoods()
+        else if (event === 'GOODS_ITEMS_INVALIDATED') resetGoods()
+      }),
+    [service, shipmentId, reloadDeclaration, rereadGoods, resetGoods],
+  )
 
   const reload = useCallback(() => {
-    void refetchDeclaration()
-    void refetchGoods()
-  }, [refetchDeclaration, refetchGoods])
-
-  const firstLoadError = (declaration.data === undefined && declaration.error) || (goods.data === undefined && goods.error)
+    reloadDeclaration()
+    resetGoods()
+  }, [reloadDeclaration, resetGoods])
 
   return {
-    declaration: declaration.data ?? null,
-    items,
-    loading: declaration.isPending || goods.isPending,
-    error: firstLoadError || null,
-    loadingMore: isFetchingNextPage,
-    loadMoreError: isFetchNextPageError ? goods.error : null,
-    hasMore: hasNextPage && !isFetchNextPageError,
-    loadMore,
+    declaration: declaration.value ?? null,
+    items: goods.items,
+    loading: declaration.loading || goods.loading,
+    error: declaration.error || goods.error || null,
+    loadingMore: goods.loadingMore,
+    loadMoreError: goods.loadMoreError,
+    hasMore: goods.hasMore,
+    loadMore: goods.loadMore,
     reload,
   }
 }

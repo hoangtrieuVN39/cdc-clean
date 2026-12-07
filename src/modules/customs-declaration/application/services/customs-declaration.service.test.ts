@@ -20,7 +20,10 @@ describe('CustomsDeclarationService', () => {
         calls.push({ shipmentId, request: updateRequest, signal })
         return { revision: '5' }
       },
-    }, {} as never)
+      getDeclaration: async () => Promise.reject(new Error('not used')),
+      listGoodsItems: async () => Promise.reject(new Error('not used')),
+      subscribe: () => () => undefined,
+    })
 
     await expect(service.updateGoodsItems('shipment-1', request)).resolves.toEqual({ revision: '5' })
     expect(calls).toEqual([{ shipmentId: 'shipment-1', request, signal: undefined }])

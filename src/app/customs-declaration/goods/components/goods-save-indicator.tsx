@@ -3,7 +3,7 @@
 import { useT, type MessageKey } from '@/app/customs-declaration/i18n/i18n'
 import { COLOR } from '@/shared/ui/design-tokens'
 
-import type { GoodsSaveStatus } from '../model/goods-edit-draft'
+import type { GoodsSaveStatus } from '../model/goods-save-status'
 
 export interface GoodsSaveIndicatorProps {
   status: GoodsSaveStatus

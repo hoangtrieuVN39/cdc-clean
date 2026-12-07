@@ -1,1 +1,1 @@
-export { GoodsSectionContainer } from './goods-section.container'
+export { GoodsSection } from './components/goods-section'

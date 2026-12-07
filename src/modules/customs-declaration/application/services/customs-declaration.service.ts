@@ -1,36 +1,39 @@
-import type { CursorQueryDescriptor, QueryDescriptor } from '@/lib/query'
-
 import type { CustomsDeclaration } from '../../domain'
 import type {
   GoodsItemPage,
   UpdateGoodsItemsRequest,
   UpdateGoodsItemsResponse,
 } from '../dto/customs-declaration.dto'
-import type { CustomsDeclarationQueries } from '../ports/customs-declaration-queries.port'
+import type { CustomsDeclarationEventListener } from '../ports/customs-declaration-events.port'
 import type { CustomsDeclarationRepository } from '../ports/customs-declaration.repository'
 
 const PAGE_SIZE = 50
 
+/** The goods section's reads and saves. Screens subscribe to learn when to read again. */
 export class CustomsDeclarationService {
   constructor(
-    private readonly repository: Pick<CustomsDeclarationRepository, 'updateGoodsItems'>,
-    private readonly queries: Pick<CustomsDeclarationQueries, 'declaration' | 'goodsItems'>,
-  ) { }
+    private readonly repository: Pick<CustomsDeclarationRepository, 'getDeclaration' | 'listGoodsItems' | 'updateGoodsItems' | 'subscribe'>,
+  ) {}
 
-  declarationQuery(shipmentId: string): QueryDescriptor<CustomsDeclaration> {
-    return this.queries.declaration(shipmentId)
+  getDeclaration(shipmentId: string, signal?: AbortSignal): Promise<CustomsDeclaration> {
+    return this.repository.getDeclaration(shipmentId, signal)
   }
 
-  goodsItemsQuery(shipmentId: string): CursorQueryDescriptor<GoodsItemPage> {
-    return this.queries.goodsItems(shipmentId, PAGE_SIZE)
+  /** One page of goods rows; start without a cursor and pass each page's `nextCursor` for the next. */
+  listGoodsItems(shipmentId: string, cursor: string | undefined, signal?: AbortSignal): Promise<GoodsItemPage> {
+    return this.repository.listGoodsItems(shipmentId, { cursor, limit: PAGE_SIZE }, signal)
   }
 
-  /** On success the cached declaration and rows already show the change. */
+  /** On success the declaration and rows are already cached with the change, and subscribers are told. */
   updateGoodsItems(
     shipmentId: string,
     request: UpdateGoodsItemsRequest,
     signal?: AbortSignal,
   ): Promise<UpdateGoodsItemsResponse> {
     return this.repository.updateGoodsItems(shipmentId, request, signal)
+  }
+
+  subscribe(shipmentId: string, listener: CustomsDeclarationEventListener): () => void {
+    return this.repository.subscribe(shipmentId, listener)
   }
 }

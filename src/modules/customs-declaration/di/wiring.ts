@@ -3,21 +3,13 @@ import { asSingleton, createToken, type AppModule, type Provider } from '@logiup
 import { CustomsDeclarationService, GoodsCatalogService, ImportGoodsFromCatalogUseCase } from '../application'
 import {
   CustomsDeclarationCache,
-  CustomsDeclarationQueryOptions,
   CustomsDeclarationTelemetry,
   HttpCustomsDeclarationRepository,
   MockCustomsDeclarationRepository,
 } from '../infrastructure'
-import {
-  ANALYTICS,
-  CLOCK,
-  ID_GENERATOR,
-  PLATFORM_API_CLIENT,
-  QUERY_CLIENT,
-} from '@/shared/di/tokens'
+import { ANALYTICS, CLOCK, ID_GENERATOR, PLATFORM_API_CLIENT } from '@/shared/di/tokens'
 import {
   CUSTOMS_DECLARATION_DATA_ADAPTER,
-  CUSTOMS_DECLARATION_QUERIES,
   CUSTOMS_DECLARATION_REPOSITORY,
   CUSTOMS_DECLARATION_SERVICE,
   CUSTOMS_DECLARATION_TELEMETRY,
@@ -26,7 +18,7 @@ import {
   IMPORT_GOODS_FROM_CATALOG_USE_CASE,
 } from './tokens'
 
-/** Module-internal: repositories write through it and the query options key their reads with it. */
+/** Module-internal: the read cache both repositories go through, and the source of their events. */
 const CUSTOMS_DECLARATION_CACHE = createToken<CustomsDeclarationCache>('customs-declaration.cache')
 
 export type RuntimeMode = 'development' | 'test' | 'production'
@@ -42,7 +34,7 @@ export const shouldUseCustomsDeclarationMock = ({ mockRequested, mode }: Customs
 export function customsDeclarationProviders(options: CustomsDeclarationDiOptions): Provider[] {
   const useMock = shouldUseCustomsDeclarationMock(options)
   return [
-    asSingleton(CUSTOMS_DECLARATION_CACHE, ({ container }) => new CustomsDeclarationCache(container.resolve(QUERY_CLIENT))),
+    asSingleton(CUSTOMS_DECLARATION_CACHE, ({ container }) => new CustomsDeclarationCache(container.resolve(CLOCK))),
     asSingleton(CUSTOMS_DECLARATION_DATA_ADAPTER, ({ container }) =>
       useMock
         ? new MockCustomsDeclarationRepository(container.resolve(CUSTOMS_DECLARATION_CACHE))
@@ -50,14 +42,6 @@ export function customsDeclarationProviders(options: CustomsDeclarationDiOptions
             container.resolve(PLATFORM_API_CLIENT),
             container.resolve(CUSTOMS_DECLARATION_CACHE),
           ),
-    ),
-    asSingleton(
-      CUSTOMS_DECLARATION_QUERIES,
-      ({ container }) =>
-        new CustomsDeclarationQueryOptions(
-          container.resolve(CUSTOMS_DECLARATION_DATA_ADAPTER),
-          container.resolve(CUSTOMS_DECLARATION_CACHE),
-        ),
     ),
     asSingleton(CUSTOMS_DECLARATION_REPOSITORY, ({ container }) => container.resolve(CUSTOMS_DECLARATION_DATA_ADAPTER)),
     asSingleton(GOODS_CATALOG_REPOSITORY, ({ container }) => container.resolve(CUSTOMS_DECLARATION_DATA_ADAPTER)),
@@ -68,14 +52,11 @@ export function customsDeclarationProviders(options: CustomsDeclarationDiOptions
     ),
     asSingleton(
       CUSTOMS_DECLARATION_SERVICE,
-      ({ container }) => new CustomsDeclarationService(
-          container.resolve(CUSTOMS_DECLARATION_REPOSITORY),
-          container.resolve(CUSTOMS_DECLARATION_QUERIES),
-        ),
+      ({ container }) => new CustomsDeclarationService(container.resolve(CUSTOMS_DECLARATION_REPOSITORY)),
     ),
     asSingleton(
       GOODS_CATALOG_SERVICE,
-      ({ container }) => new GoodsCatalogService(container.resolve(CUSTOMS_DECLARATION_QUERIES)),
+      ({ container }) => new GoodsCatalogService(container.resolve(GOODS_CATALOG_REPOSITORY)),
     ),
     asSingleton(
       IMPORT_GOODS_FROM_CATALOG_USE_CASE,

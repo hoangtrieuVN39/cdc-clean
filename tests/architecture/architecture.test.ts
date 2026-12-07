@@ -51,7 +51,12 @@ const inAppDi = (path: string) => path.startsWith('app/di/')
 const inModuleDi = (path: string) => /^modules\/[^/]+\/di(\/|$)/.test(path)
 const inDi = (path: string) => inAppDi(path) || inModuleDi(path) || path.startsWith('shared/di/')
 const isAppRoot = (path: string) => /^app\/customs-declaration\/App\.tsx$/.test(path)
-const isContainer = (path: string) => /\.container\.tsx$/.test(path)
+// Workflow components own one feature lifecycle; leaf views consume their local props.
+const WORKFLOW_COMPONENTS: Readonly<Record<string, true>> = {
+  'app/customs-declaration/goods/components/goods-section': true,
+  'app/customs-declaration/goods/components/goods-catalog-import/goods-catalog-import-dialog': true,
+}
+const isWorkflowComponent = (path: string) => WORKFLOW_COMPONENTS[path.replace(/\.tsx$/, '')] === true
 const isGoodsView = (path: string) => FILES.some((file) => /^app\/customs-declaration\/goods\//.test(file.path) && file.path === path && file.path.endsWith('.tsx'))
 /** React hooks (`use-*`) and pure view models (`model/`). */
 const isInHooksOrModelFolder = (path: string) => /^app\/.+\/(hooks|model)\//.test(path)
@@ -77,23 +82,22 @@ describe('architecture rules', () => {
     ).toEqual([])
   })
 
-  it('application imports only its own application and domain, lib/query, and no package', () => {
+  it('application imports only its own application and domain, and no package', () => {
     expect(
       violations((file, _specifier, resolved) => {
         if (layerOf(file.path) !== 'application') return false
-        if (/^lib\/query(\/|$)/.test(resolved)) return false
         return moduleOf(resolved) !== moduleOf(file.path) || !['application', 'domain'].includes(layerOf(resolved) ?? '')
       }),
     ).toEqual([])
   })
 
-  it('infrastructure imports only its own module, lib/infrastructure, lib/query and lib/validation', () => {
+  it('infrastructure imports only its own module, lib/infrastructure and lib/validation', () => {
     expect(
       violations((file, _specifier, resolved) => {
         if (layerOf(file.path) !== 'infrastructure') return false
         if (!resolved) return true
         const ctx = moduleOf(file.path)
-        return !resolved.startsWith(`modules/${ctx}/`) && !/^lib\/(infrastructure|query|validation)(\/|$)/.test(resolved)
+        return !resolved.startsWith(`modules/${ctx}/`) && !/^lib\/(infrastructure|validation)(\/|$)/.test(resolved)
       }),
     ).toEqual([])
   })
@@ -115,12 +119,6 @@ describe('architecture rules', () => {
     expect(violations((file, _specifier, resolved) => file.path.startsWith('lib/') && /^(modules|shared|app)\//.test(resolved))).toEqual([])
   })
 
-  it('lib/query, which application code may use, imports no package and nothing outside lib/query', () => {
-    expect(
-      violations((file, _specifier, resolved) => file.path.startsWith('lib/query/') && !resolved.startsWith('lib/query')),
-    ).toEqual([])
-  })
-
   it('React lives in app code and shared UI and hooks only', () => {
     expect(
       violations(
@@ -132,12 +130,12 @@ describe('architecture rules', () => {
     ).toEqual([])
   })
 
-  it('the DI container is used in di/; its React binding only in Feature Containers and App', () => {
+  it('keeps the DI container in di/ and its React binding in workflow components or App', () => {
     expect(
       violations((file, specifier) => {
         // App receives the built AppCore (type only) from the composition root.
         if (specifier === '@logiup/frontend-core') return file.path !== 'app/di/index.ts' && !inModuleDi(file.path) && !file.path.startsWith('shared/di/') && !isAppRoot(file.path)
-        if (specifier === '@logiup/frontend-core/react') return !isContainer(file.path) && !isAppRoot(file.path)
+        if (specifier === '@logiup/frontend-core/react') return !isWorkflowComponent(file.path) && !isAppRoot(file.path)
         return false
       }),
     ).toEqual([])
@@ -150,28 +148,35 @@ describe('architecture rules', () => {
     expect(offenders).toEqual([])
   })
 
-  it('useService is called only in Feature Containers', () => {
-    const offenders = FILES.filter((file) => !isTest(file) && /\buseService\(/.test(file.text) && !isContainer(file.path)).map((file) => file.path)
+  it('useService is called only in workflow components', () => {
+    const offenders = FILES.filter((file) => !isTest(file) && /\buseService\(/.test(file.text) && !isWorkflowComponent(file.path)).map((file) => file.path)
     expect(offenders).toEqual([])
   })
 
-  it('presentational components take props only: no DI, hooks of the data layer, or adapters', () => {
+  it('leaf views take props only: no DI or data hooks', () => {
     expect(
       violations(
         (_file, specifier, resolved) =>
-          specifier.startsWith('@logiup/frontend-core') || inDi(resolved) || isAppHook(resolved) || /^modules\/[^/]+\/infrastructure(\/|$)/.test(resolved),
-        (file) => !isTest(file) && isGoodsView(file.path) && !isContainer(file.path),
+          specifier.startsWith('@logiup/frontend-core') || inDi(resolved) || isAppHook(resolved.replace(/\.tsx?$/, '')),
+        (file) => !isTest(file) && isGoodsView(file.path) && !isWorkflowComponent(file.path),
       ),
     ).toEqual([])
   })
 
-  it('presentational components never import a Feature Container (it is passed in as a slot)', () => {
-    const exportsContainer = (resolved: string) =>
-      /\.container$/.test(resolved) || FILES.some((candidate) => candidate.path === `${resolved}/index.ts` && /\.container['"]/.test(candidate.text))
+  it('leaf views do not import workflow components', () => {
     expect(
       violations(
-        (_file, _specifier, resolved) => exportsContainer(resolved),
-        (file) => !isTest(file) && isGoodsView(file.path) && !isContainer(file.path),
+        (_file, _specifier, resolved) => isWorkflowComponent(resolved) || resolved === 'app/customs-declaration/goods',
+        (file) => !isTest(file) && isGoodsView(file.path) && !isWorkflowComponent(file.path),
+      ),
+    ).toEqual([])
+  })
+
+  it('goods presentation never imports infrastructure directly', () => {
+    expect(
+      violations(
+        (_file, _specifier, resolved) => resolved.startsWith('lib/infrastructure/') || layerOf(resolved) === 'infrastructure',
+        (file) => !isTest(file) && file.path.startsWith('app/customs-declaration/goods/'),
       ),
     ).toEqual([])
   })

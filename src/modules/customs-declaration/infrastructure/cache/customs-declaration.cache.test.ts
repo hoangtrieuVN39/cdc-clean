@@ -1,8 +1,7 @@
-import { QueryObserver, type InfiniteData } from '@tanstack/query-core'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
-import { createQueryClient } from '@/lib/infrastructure/query-client'
-import type { GoodsItemPage } from '../../application'
+import { ReadCache } from '@/lib/infrastructure/read-cache'
+import type { CustomsDeclarationEvent, GoodsCatalogPage, GoodsItemPage } from '../../application'
 import { CustomsDeclaration, GoodsItem } from '../../domain'
 import { CustomsDeclarationCache } from './customs-declaration.cache'
 
@@ -10,78 +9,133 @@ const declaration = (revision: string, shipmentId = 'a') =>
   new CustomsDeclaration({ id: `decl-${shipmentId}`, shipmentId, revision })
 const goodsItem = (id: string, description: string) =>
   new GoodsItem({ id, position: 1, itemCode: null, hsCode: null, description })
+const page = (items: GoodsItem[], nextCursor: string | null = null): GoodsItemPage => ({ items, nextCursor })
+const emptyCatalog = (): GoodsCatalogPage => ({ items: [], nextCursor: null })
 
 function setup() {
-  const client = createQueryClient()
-  return { client, cache: new CustomsDeclarationCache(client) }
+  let now = 0
+  const clock = { now: () => now }
+  const store = new ReadCache(clock)
+  const cache = new CustomsDeclarationCache(clock, store)
+  const events: CustomsDeclarationEvent[] = []
+  cache.subscribe('a', (event) => events.push(event))
+  return { cache, store, events, advance: (ms: number) => (now += ms) }
 }
 
 describe('CustomsDeclarationCache', () => {
-  it('writes an update through to the declaration and every loaded goods page', async () => {
-    const { client, cache } = setup()
-    client.setQueryData(cache.declarationKey('a'), declaration('1'))
-    client.setQueryData<InfiniteData<GoodsItemPage, string | undefined>>(cache.goodsItemsKey('a', 50), {
-      pages: [
-        { items: [goodsItem('g-1', 'old')], nextCursor: 'two' },
-        { items: [goodsItem('g-2', 'kept')], nextCursor: null },
-      ],
-      pageParams: [undefined, 'two'],
-    })
-
-    await cache.applyGoodsItemsUpdate('a', '2', [{ id: 'g-1', itemCode: 'AT-001', hsCode: null, description: 'new' }])
-
-    expect(client.getQueryData<CustomsDeclaration>(cache.declarationKey('a'))?.revision).toBe('2')
-    const pages = client.getQueryData<InfiniteData<GoodsItemPage>>(cache.goodsItemsKey('a', 50))?.pages ?? []
-    expect(pages.flatMap((page) => page.items.map((item) => item.description))).toEqual(['new', 'kept'])
-    expect(client.getQueryState(cache.goodsItemsKey('a', 50))?.isInvalidated).toBe(false)
-  })
-
-  it('does not let a read that started before the write replace what the write cached', async () => {
-    const { client, cache } = setup()
-    let releaseFirstRead: ((value: CustomsDeclaration) => void) | undefined
+  it('serves the declaration and goods pages for 60 seconds and catalogue pages for 30', async () => {
+    const { cache, advance } = setup()
     let reads = 0
-    const observer = new QueryObserver(client, {
-      queryKey: cache.declarationKey('a'),
-      queryFn: () => {
-        reads += 1
-        if (reads === 1) return new Promise<CustomsDeclaration>((resolve) => (releaseFirstRead = resolve))
-        return Promise.resolve(declaration('2'))
-      },
-    })
-    const unsubscribe = observer.subscribe(() => undefined)
-    await vi.waitFor(() => expect(releaseFirstRead).toBeDefined())
+    const readAll = async () => {
+      await cache.readDeclaration('a', async () => (reads++, declaration('1')))
+      await cache.readGoodsItems('a', { limit: 50 }, async () => (reads++, page([])))
+      await cache.readCatalog('a', { limit: 50 }, async () => (reads++, emptyCatalog()))
+    }
 
-    await cache.applyGoodsItemsUpdate('a', '2', [])
-    releaseFirstRead?.(declaration('1'))
+    await readAll()
+    advance(30_000)
+    await readAll()
+    expect(reads).toBe(3)
+    advance(1)
+    await readAll()
+    expect(reads).toBe(4)
+    advance(30_000) // 60s since the first read; the catalogue was read again 30s ago
+    await readAll()
+    expect(reads).toBe(6)
+  })
 
-    await vi.waitFor(() => expect(client.getQueryData<CustomsDeclaration>(cache.declarationKey('a'))?.revision).toBe('2'))
-    expect(reads).toBe(2)
+  it('writes an update through to the declaration and every loaded goods page, then says so', async () => {
+    const { cache, store, events } = setup()
+    await cache.readDeclaration('a', async () => declaration('1'))
+    await cache.readGoodsItems('a', { limit: 50 }, async () => page([goodsItem('g-1', 'old')], 'two'))
+    await cache.readGoodsItems('a', { cursor: 'two', limit: 50 }, async () => page([goodsItem('g-2', 'kept')]))
+
+    cache.applyGoodsItemsUpdate('a', '2', [{ id: 'g-1', itemCode: 'AT-001', hsCode: null, description: 'new' }])
+
+    expect(store.get<CustomsDeclaration>(cache.declarationKey('a'))?.revision).toBe('2')
+    const first = store.get<GoodsItemPage>(cache.goodsItemsKey('a', { limit: 50 }))
+    const second = store.get<GoodsItemPage>(cache.goodsItemsKey('a', { cursor: 'two', limit: 50 }))
+    expect([...(first?.items ?? []), ...(second?.items ?? [])].map((item) => item.description)).toEqual(['new', 'kept'])
+    expect(first?.items[0].itemCode).toBe('AT-001')
+    expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_UPDATED', 'CATALOG_INVALIDATED'])
+  })
+
+  it('writes the saved revision even when the cached declaration has expired', async () => {
+    const { cache, store, advance } = setup()
+    await cache.readDeclaration('a', async () => declaration('1'))
+    advance(60_001)
+
+    cache.applyGoodsItemsUpdate('a', '2', [])
+
+    expect(store.get<CustomsDeclaration>(cache.declarationKey('a'))).toEqual(declaration('2'))
+  })
+
+  it('drops the catalogue after an update, since its markers may have moved', async () => {
+    const { cache, store } = setup()
+    await cache.readCatalog('a', { q: 'áo', limit: 50 }, async () => emptyCatalog())
+
+    cache.applyGoodsItemsUpdate('a', '2', [])
+
+    expect(store.get(cache.catalogKey('a', { q: 'áo', limit: 50 }))).toBeUndefined()
+  })
+
+  it('caches the declaration an import returned and drops the goods list and catalogue', async () => {
+    const { cache, store, events } = setup()
+    await cache.readGoodsItems('a', { limit: 50 }, async () => page([goodsItem('g-1', 'old')]))
+    await cache.readCatalog('a', { limit: 50 }, async () => emptyCatalog())
+
+    cache.applyCatalogImport('a', declaration('3'))
+
+    expect(store.get<CustomsDeclaration>(cache.declarationKey('a'))?.revision).toBe('3')
+    expect(store.get(cache.goodsItemsKey('a', { limit: 50 }))).toBeUndefined()
+    expect(store.get(cache.catalogKey('a', { limit: 50 }))).toBeUndefined()
+    expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_INVALIDATED', 'CATALOG_INVALIDATED'])
+  })
+
+  it('does not let a read that started before a write replace what the write cached', async () => {
+    const { cache, store } = setup()
+    let releaseGoods!: (value: GoodsItemPage) => void
+    const staleGoods = cache.readGoodsItems('a', { limit: 50 }, () => new Promise((resolve) => (releaseGoods = resolve)))
+
+    cache.applyCatalogImport('a', declaration('2'))
+    releaseGoods(page([goodsItem('g-1', 'stale')]))
+    await staleGoods
+
+    expect(store.get(cache.goodsItemsKey('a', { limit: 50 }))).toBeUndefined()
+  })
+
+  it('drops everything cached for one shipment and nothing for another', async () => {
+    const { cache, store, events } = setup()
+    await cache.readDeclaration('a', async () => declaration('1'))
+    await cache.readDeclaration('b', async () => declaration('1', 'b'))
+    const eventsOfB: CustomsDeclarationEvent[] = []
+    cache.subscribe('b', (event) => eventsOfB.push(event))
+
+    cache.invalidateShipment('a')
+
+    expect(store.get(cache.declarationKey('a'))).toBeUndefined()
+    expect(store.get<CustomsDeclaration>(cache.declarationKey('b'))?.revision).toBe('1')
+    expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_INVALIDATED', 'CATALOG_INVALIDATED'])
+    expect(eventsOfB).toEqual([])
+  })
+
+  it('keeps the shipments apart even when one id is a prefix of another', async () => {
+    const { cache, store } = setup()
+    await cache.readDeclaration('a:1', async () => declaration('1', 'a:1'))
+
+    cache.invalidateShipment('a')
+
+    expect(store.get<CustomsDeclaration>(cache.declarationKey('a:1'))?.revision).toBe('1')
+  })
+
+  it('stops telling a listener once it unsubscribes', () => {
+    const { cache } = setup()
+    const heard: CustomsDeclarationEvent[] = []
+    const unsubscribe = cache.subscribe('a', (event) => heard.push(event))
+
     unsubscribe()
-  })
+    cache.invalidateShipment('a')
 
-  it('invalidates the catalogue after an update, and the goods list too after an import', async () => {
-    const { client, cache } = setup()
-    const catalogKey = cache.catalogKey('a', { limit: 50 })
-    client.setQueryData(catalogKey, { pages: [], pageParams: [] })
-    client.setQueryData(cache.goodsItemsKey('a', 50), { pages: [], pageParams: [] })
-
-    await cache.applyGoodsItemsUpdate('a', '2', [])
-    expect(client.getQueryState(catalogKey)?.isInvalidated).toBe(true)
-    expect(client.getQueryState(cache.goodsItemsKey('a', 50))?.isInvalidated).toBe(false)
-
-    await cache.applyCatalogImport('a', declaration('3'))
-    expect(client.getQueryData<CustomsDeclaration>(cache.declarationKey('a'))?.revision).toBe('3')
-    expect(client.getQueryState(cache.goodsItemsKey('a', 50))?.isInvalidated).toBe(true)
-  })
-
-  it('invalidates everything cached for one shipment and nothing for another', async () => {
-    const { client, cache } = setup()
-    client.setQueryData(cache.declarationKey('a'), declaration('1'))
-    client.setQueryData(cache.declarationKey('b'), declaration('1', 'b'))
-
-    await cache.invalidateShipment('a')
-
-    expect(client.getQueryState(cache.declarationKey('a'))?.isInvalidated).toBe(true)
-    expect(client.getQueryState(cache.declarationKey('b'))?.isInvalidated).toBe(false)
+    expect(heard).toEqual([])
   })
 })

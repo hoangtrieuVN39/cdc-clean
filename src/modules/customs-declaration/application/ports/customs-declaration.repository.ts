@@ -5,9 +5,13 @@ import type {
   UpdateGoodsItemsRequest,
   UpdateGoodsItemsResponse,
 } from '../dto/customs-declaration.dto'
+import type { CustomsDeclarationEventSource } from './customs-declaration-events.port'
 
-/** Reads always go to the source; caching is the job of `CustomsDeclarationQueries`. */
-export interface CustomsDeclarationRepository {
+/**
+ * Reads may be answered from the repository's cache. Writes keep that cache in step and tell
+ * subscribers what changed, so screens re-run their reads instead of patching their own copies.
+ */
+export interface CustomsDeclarationRepository extends CustomsDeclarationEventSource {
   getDeclaration(shipmentId: string, signal?: AbortSignal): Promise<CustomsDeclaration>
   listGoodsItems(shipmentId: string, request?: GoodsItemPageRequest, signal?: AbortSignal): Promise<GoodsItemPage>
   updateGoodsItems(

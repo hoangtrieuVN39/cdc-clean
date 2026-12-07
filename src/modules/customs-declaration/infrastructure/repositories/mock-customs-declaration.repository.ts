@@ -1,4 +1,5 @@
 import type {
+  CustomsDeclarationEventListener,
   CustomsDeclarationRepository,
   GoodsCatalogPage,
   GoodsCatalogPageRequest,
@@ -61,22 +62,50 @@ export class MockCustomsDeclarationRepository implements CustomsDeclarationRepos
 
   constructor(private readonly cache: CustomsDeclarationCache) {}
 
-  // --- Reads ---
+  // --- Reads (answered from the cache while fresh, like the HTTP repository) ---
 
-  async getDeclaration(shipmentId: string, signal?: AbortSignal): Promise<CustomsDeclaration> {
-    signal?.throwIfAborted()
-    return this.declaration(shipmentId, this.shipment(shipmentId))
+  getDeclaration(shipmentId: string, signal?: AbortSignal): Promise<CustomsDeclaration> {
+    return this.cache.readDeclaration(
+      shipmentId,
+      async (loadSignal) => {
+        loadSignal.throwIfAborted()
+        return this.declaration(shipmentId, this.shipment(shipmentId))
+      },
+      signal,
+    )
   }
 
-  async listGoodsItems(shipmentId: string, request?: GoodsItemPageRequest, signal?: AbortSignal): Promise<GoodsItemPage> {
-    signal?.throwIfAborted()
-    return paginate(this.shipment(shipmentId).goodsItems, request?.cursor, request?.limit)
+  listGoodsItems(shipmentId: string, request?: GoodsItemPageRequest, signal?: AbortSignal): Promise<GoodsItemPage> {
+    return this.cache.readGoodsItems(
+      shipmentId,
+      request,
+      async (loadSignal) => {
+        loadSignal.throwIfAborted()
+        return paginate(this.shipment(shipmentId).goodsItems, request?.cursor, request?.limit)
+      },
+      signal,
+    )
   }
 
-  async listGoodsCatalog(shipmentId: string, request?: GoodsCatalogPageRequest, signal?: AbortSignal): Promise<GoodsCatalogPage> {
-    signal?.throwIfAborted()
-    const matching = this.catalog(this.shipment(shipmentId).goodsItems).filter((item) => item.matches(request?.q ?? ''))
-    return paginate(matching, request?.cursor, request?.limit)
+  listGoodsCatalog(shipmentId: string, request?: GoodsCatalogPageRequest, signal?: AbortSignal): Promise<GoodsCatalogPage> {
+    return this.cache.readCatalog(
+      shipmentId,
+      request,
+      async (loadSignal) => {
+        loadSignal.throwIfAborted()
+        const matching = this.catalog(this.shipment(shipmentId).goodsItems).filter((item) => item.matches(request?.q ?? ''))
+        return paginate(matching, request?.cursor, request?.limit)
+      },
+      signal,
+    )
+  }
+
+  refreshGoodsCatalog(shipmentId: string): void {
+    this.cache.invalidateCatalog(shipmentId)
+  }
+
+  subscribe(shipmentId: string, listener: CustomsDeclarationEventListener): () => void {
+    return this.cache.subscribe(shipmentId, listener)
   }
 
   // --- Writes ---
@@ -119,7 +148,7 @@ export class MockCustomsDeclarationRepository implements CustomsDeclarationRepos
     state.revision += 1
 
     const customsDeclaration = this.declaration(shipmentId, state)
-    await this.cache.applyCatalogImport(shipmentId, customsDeclaration)
+    this.cache.applyCatalogImport(shipmentId, customsDeclaration)
 
     return {
       customsDeclaration,
@@ -155,7 +184,7 @@ export class MockCustomsDeclarationRepository implements CustomsDeclarationRepos
     state.revision += 1
 
     const nextRevision = String(state.revision)
-    await this.cache.applyGoodsItemsUpdate(shipmentId, nextRevision, request.items)
+    this.cache.applyGoodsItemsUpdate(shipmentId, nextRevision, request.items)
 
     return { revision: nextRevision }
   }

@@ -25,7 +25,11 @@ export type {
   CustomsDeclarationTelemetryPort,
   GoodsCatalogImportOperation,
 } from './ports/customs-declaration-telemetry.port'
-export type { CustomsDeclarationQueries, GoodsCatalogQuery } from './ports/customs-declaration-queries.port'
+export type {
+  CustomsDeclarationEvent,
+  CustomsDeclarationEventListener,
+  CustomsDeclarationEventSource,
+} from './ports/customs-declaration-events.port'
 export type { CustomsDeclarationRepository } from './ports/customs-declaration.repository'
 export type { GoodsCatalogRepository } from './ports/goods-catalog.repository'
 

@@ -1,12 +1,10 @@
-import type { InfiniteData, QueryKey } from '@tanstack/query-core'
 import { describe, expect, it } from 'vitest'
 
 import { createPlatformApiClient } from '@/lib/infrastructure/platform-api'
-import { createQueryClient } from '@/lib/infrastructure/query-client'
-import type { CustomsDeclarationRepository, GoodsCatalogRepository, GoodsItemPage } from '../../application'
+import { ReadCache } from '@/lib/infrastructure/read-cache'
+import type { CustomsDeclarationEvent, CustomsDeclarationRepository, GoodsCatalogRepository, GoodsItemPage } from '../../application'
 import { CustomsDeclaration, CustomsDeclarationRevisionConflictError } from '../../domain'
 import { CustomsDeclarationCache } from '../cache/customs-declaration.cache'
-import { CustomsDeclarationQueryOptions } from '../cache/customs-declaration.queries'
 import { HttpCustomsDeclarationRepository } from './http-customs-declaration.repository'
 import { MockCustomsDeclarationRepository } from './mock-customs-declaration.repository'
 
@@ -131,19 +129,19 @@ const adapters: { name: string; create: (cache: CustomsDeclarationCache) => Cust
 
 describe.each(adapters)('$name customs declaration contract', ({ create }) => {
   function setup() {
-    const client = createQueryClient()
-    const cache = new CustomsDeclarationCache(client)
+    const clock = { now: () => 0 }
+    const store = new ReadCache(clock)
+    const cache = new CustomsDeclarationCache(clock, store)
     const repository = create(cache)
-    const queries = new CustomsDeclarationQueryOptions(repository, cache)
+    const events: CustomsDeclarationEvent[] = []
+    repository.subscribe('a', (event) => events.push(event))
     const loadShipment = async (shipmentId: string) => {
-      await client.fetchQuery(queries.declaration(shipmentId))
-      await client.fetchInfiniteQuery(queries.goodsItems(shipmentId, 50))
+      await repository.getDeclaration(shipmentId)
+      await repository.listGoodsItems(shipmentId, { limit: 50 })
     }
-    const cachedDeclaration = (shipmentId: string) => client.getQueryData<CustomsDeclaration>(cache.declarationKey(shipmentId))
-    const cachedGoods = (shipmentId: string) =>
-      client.getQueryData<InfiniteData<GoodsItemPage>>(cache.goodsItemsKey(shipmentId, 50))?.pages.flatMap((page) => page.items)
-    const isInvalidated = (key: QueryKey) => client.getQueryState(key)?.isInvalidated
-    return { client, cache, repository, queries, loadShipment, cachedDeclaration, cachedGoods, isInvalidated }
+    const cachedDeclaration = (shipmentId: string) => store.get<CustomsDeclaration>(cache.declarationKey(shipmentId))
+    const cachedGoods = (shipmentId: string) => store.get<GoodsItemPage>(cache.goodsItemsKey(shipmentId, { limit: 50 }))?.items
+    return { cache, store, repository, events, loadShipment, cachedDeclaration, cachedGoods }
   }
 
   it('continues after the returned cursor without repeating the first page', async () => {
@@ -167,7 +165,7 @@ describe.each(adapters)('$name customs declaration contract', ({ create }) => {
   })
 
   it('writes updateGoodsItems through to the cached declaration and goods pages', async () => {
-    const { repository, cache, loadShipment, cachedDeclaration, cachedGoods, isInvalidated } = setup()
+    const { repository, events, loadShipment, cachedDeclaration, cachedGoods } = setup()
     await loadShipment('a')
 
     const response = await repository.updateGoodsItems('a', {
@@ -178,11 +176,11 @@ describe.each(adapters)('$name customs declaration contract', ({ create }) => {
     expect(response.revision).toBe('2')
     expect(cachedDeclaration('a')?.revision).toBe('2')
     expect(cachedGoods('a')?.[0].description).toBe('Áo mới')
-    expect(isInvalidated(cache.goodsItemsKey('a', 50))).toBe(false)
+    expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_UPDATED', 'CATALOG_INVALIDATED'])
   })
 
   it('rejects updateGoodsItems on revision conflict and invalidates the shipment', async () => {
-    const { repository, cache, loadShipment, isInvalidated } = setup()
+    const { repository, events, loadShipment, cachedDeclaration, cachedGoods } = setup()
     await loadShipment('a')
 
     await expect(
@@ -192,8 +190,9 @@ describe.each(adapters)('$name customs declaration contract', ({ create }) => {
       }),
     ).rejects.toBeInstanceOf(CustomsDeclarationRevisionConflictError)
 
-    expect(isInvalidated(cache.declarationKey('a'))).toBe(true)
-    expect(isInvalidated(cache.goodsItemsKey('a', 50))).toBe(true)
+    expect(cachedDeclaration('a')).toBeUndefined()
+    expect(cachedGoods('a')).toBeUndefined()
+    expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_INVALIDATED', 'CATALOG_INVALIDATED'])
   })
 
   it('lists goods catalog with search filter, cursor pagination, and inDeclaration markers', async () => {
@@ -211,12 +210,24 @@ describe.each(adapters)('$name customs declaration contract', ({ create }) => {
     expect(filtered.items.map((item) => item.id)).toEqual(['cat-2'])
   })
 
-  it('imports catalog items, reports duplicates and missing IDs, updates the declaration, and invalidates lists', async () => {
-    const { client, repository, cache, queries, loadShipment, cachedDeclaration, isInvalidated } = setup()
+  it('refreshGoodsCatalog forgets cached catalogue pages only and says so', async () => {
+    const { repository, store, cache, events, loadShipment, cachedDeclaration } = setup()
     await loadShipment('a')
-    const catalogQuery = queries.catalog('a', { q: 'QJ-002', limit: 50 })
-    const catalogBefore = await client.fetchInfiniteQuery(catalogQuery)
-    expect(catalogBefore.pages[0].items[0].inDeclaration).toBe(false)
+    await repository.listGoodsCatalog('a', { limit: 50 })
+    events.length = 0
+
+    repository.refreshGoodsCatalog('a')
+
+    expect(store.get(cache.catalogKey('a', { limit: 50 }))).toBeUndefined()
+    expect(cachedDeclaration('a')).toBeDefined()
+    expect(events).toEqual(['CATALOG_INVALIDATED'])
+  })
+
+  it('imports catalog items, reports duplicates and missing IDs, updates the declaration, and invalidates lists', async () => {
+    const { repository, store, cache, events, loadShipment, cachedDeclaration, cachedGoods } = setup()
+    await loadShipment('a')
+    const catalogBefore = await repository.listGoodsCatalog('a', { q: 'QJ-002', limit: 50 })
+    expect(catalogBefore.items[0].inDeclaration).toBe(false)
 
     const response = await repository.importGoodsFromCatalog('a', {
       expectedRevision: '1',
@@ -231,25 +242,26 @@ describe.each(adapters)('$name customs declaration contract', ({ create }) => {
     ])
     expect(response.notFound).toEqual(['cat-missing'])
     expect(cachedDeclaration('a')?.revision).toBe('2')
-    expect(isInvalidated(cache.goodsItemsKey('a', 50))).toBe(true)
-    expect(isInvalidated(catalogQuery.queryKey)).toBe(true)
+    expect(cachedGoods('a')).toBeUndefined()
+    expect(store.get(cache.catalogKey('a', { q: 'QJ-002', limit: 50 }))).toBeUndefined()
+    expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_INVALIDATED', 'CATALOG_INVALIDATED'])
 
     const reloadedGoods = await repository.listGoodsItems('a', { limit: 50 })
     expect(reloadedGoods.items.map((item) => item.itemCode)).toContain('QJ-002')
-    const catalogAfter = await repository.listGoodsCatalog('a', { q: 'QJ-002' })
+    const catalogAfter = await repository.listGoodsCatalog('a', { q: 'QJ-002', limit: 50 })
     expect(catalogAfter.items[0].inDeclaration).toBe(true)
   })
 
   it('rejects importGoodsFromCatalog on revision conflict and invalidates the shipment', async () => {
-    const { repository, cache, loadShipment, isInvalidated } = setup()
+    const { repository, events, loadShipment, cachedDeclaration, cachedGoods } = setup()
     await loadShipment('a')
 
     await expect(
       repository.importGoodsFromCatalog('a', { expectedRevision: 'stale', catalogItemIds: ['cat-2'] }),
     ).rejects.toBeInstanceOf(CustomsDeclarationRevisionConflictError)
 
-    expect(isInvalidated(cache.declarationKey('a'))).toBe(true)
-    expect(isInvalidated(cache.goodsItemsKey('a', 50))).toBe(true)
+    expect(cachedDeclaration('a')).toBeUndefined()
+    expect(cachedGoods('a')).toBeUndefined()
+    expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_INVALIDATED', 'CATALOG_INVALIDATED'])
   })
 })
-

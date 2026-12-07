@@ -38,7 +38,7 @@ describe('goodsImportEffect', () => {
     ],
     ['nothing added', imported({ added: 0, notFound: ['x'] }), 'Đã thêm 0 dòng hàng vào tờ khai.'],
   ])('closes with one success toast for %s', (_label, outcome, message) => {
-    expect(goodsImportEffect(outcome, t)).toEqual({ toast: { tone: 'success', message }, close: true, reloadCatalog: false })
+    expect(goodsImportEffect(outcome, t)).toEqual({ toast: { tone: 'success', message }, close: true })
   })
 
   it.each<[string, GoodsImportResult, string]>([
@@ -46,14 +46,13 @@ describe('goodsImportEffect', () => {
     ['a validation error', failed(new CustomsDeclarationValidationError('HS sai')), 'Dữ liệu không hợp lệ: HS sai'],
     ['any other failure', failed(new Error('boom')), 'Không import được từ danh mục. Vui lòng thử lại.'],
   ])('keeps the dialog open with one error toast for %s', (_label, outcome, message) => {
-    expect(goodsImportEffect(outcome, t)).toEqual({ toast: { tone: 'error', message }, close: false, reloadCatalog: false })
+    expect(goodsImportEffect(outcome, t)).toEqual({ toast: { tone: 'error', message }, close: false })
   })
 
-  it('reloads the catalogue after a revision conflict', () => {
+  it('shows a conflict toast and keeps the dialog open', () => {
     expect(goodsImportEffect(failed(new CustomsDeclarationRevisionConflictError()), t)).toEqual({
       toast: { tone: 'error', message: 'Tờ khai vừa được cập nhật ở nơi khác. Đã tải lại, vui lòng thử lại.' },
       close: false,
-      reloadCatalog: true,
     })
   })
 
@@ -61,7 +60,6 @@ describe('goodsImportEffect', () => {
     expect(goodsImportEffect(failed(new DOMException('aborted', 'AbortError')), t)).toEqual({
       toast: null,
       close: false,
-      reloadCatalog: false,
     })
   })
 })

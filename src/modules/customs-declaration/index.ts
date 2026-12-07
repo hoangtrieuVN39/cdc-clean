@@ -16,6 +16,8 @@ export {
 } from './domain'
 
 export type {
+  CustomsDeclarationEvent,
+  CustomsDeclarationEventListener,
   CustomsDeclarationService,
   GoodsCatalogService,
   ImportGoodsFromCatalogUseCase,

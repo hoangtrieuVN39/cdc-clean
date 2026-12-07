@@ -1,6 +1,7 @@
 import type { PlatformApiClient, PlatformApiResult } from '@/lib/infrastructure/platform-api'
 
 import type {
+  CustomsDeclarationEventListener,
   CustomsDeclarationRepository,
   GoodsCatalogPage,
   GoodsCatalogPageRequest,
@@ -63,9 +64,10 @@ function isRefusedWrite(error: unknown): boolean {
 
 /**
  * REPOSITORY: Platform `shipment-customs` endpoints.
- * - Reads always call Platform; `CustomsDeclarationQueryOptions` caches them.
+ * - Reads go through `cache`: a fresh result answers at once, and callers of the same read share one call.
  * - Writes keep `cache` in step: a success writes the result through, and a failure that Platform did
- *   not clearly refuse invalidates the shipment, since the write may have been applied.
+ *   not clearly refuse invalidates the shipment, since the write may have been applied. Either way the
+ *   cache tells subscribers what changed.
  */
 export class HttpCustomsDeclarationRepository implements CustomsDeclarationRepository, GoodsCatalogRepository {
   constructor(
@@ -73,41 +75,66 @@ export class HttpCustomsDeclarationRepository implements CustomsDeclarationRepos
     private readonly cache: CustomsDeclarationCache,
   ) {}
 
-  // --- Reads ---
+  // --- Reads (answered from the cache while fresh) ---
 
   getDeclaration(shipmentId: string, signal?: AbortSignal): Promise<CustomsDeclaration> {
-    return callPlatform(
+    return this.cache.readDeclaration(
       shipmentId,
-      () => this.client.get(declarationPath(shipmentId), { signal, transform: parseCustomsDeclaration }),
-      toCustomsDeclaration,
+      (loadSignal) =>
+        callPlatform(
+          shipmentId,
+          () => this.client.get(declarationPath(shipmentId), { signal: loadSignal, transform: parseCustomsDeclaration }),
+          toCustomsDeclaration,
+        ),
+      signal,
     )
   }
 
   /** One page of `GET .../goods`; pass the returned `nextCursor` back as `request.cursor` for the next one. */
   listGoodsItems(shipmentId: string, request?: GoodsItemPageRequest, signal?: AbortSignal): Promise<GoodsItemPage> {
-    return callPlatform(
+    return this.cache.readGoodsItems(
       shipmentId,
-      () =>
-        this.client.get(`${declarationPath(shipmentId)}/goods`, {
-          query: { cursor: request?.cursor, limit: request?.limit },
-          signal,
-          transform: parseGoodsItemPage,
-        }),
-      toGoodsItemPage,
+      request,
+      (loadSignal) =>
+        callPlatform(
+          shipmentId,
+          () =>
+            this.client.get(`${declarationPath(shipmentId)}/goods`, {
+              query: { cursor: request?.cursor, limit: request?.limit },
+              signal: loadSignal,
+              transform: parseGoodsItemPage,
+            }),
+          toGoodsItemPage,
+        ),
+      signal,
     )
   }
 
   listGoodsCatalog(shipmentId: string, request?: GoodsCatalogPageRequest, signal?: AbortSignal): Promise<GoodsCatalogPage> {
-    return callPlatform(
+    return this.cache.readCatalog(
       shipmentId,
-      () =>
-        this.client.get(`${declarationPath(shipmentId)}/goods-catalog`, {
-          query: { q: request?.q, cursor: request?.cursor, limit: request?.limit },
-          signal,
-          transform: parseGoodsCatalogPage,
-        }),
-      toGoodsCatalogPage,
+      request,
+      (loadSignal) =>
+        callPlatform(
+          shipmentId,
+          () =>
+            this.client.get(`${declarationPath(shipmentId)}/goods-catalog`, {
+              query: { q: request?.q, cursor: request?.cursor, limit: request?.limit },
+              signal: loadSignal,
+              transform: parseGoodsCatalogPage,
+            }),
+          toGoodsCatalogPage,
+        ),
+      signal,
     )
+  }
+
+  refreshGoodsCatalog(shipmentId: string): void {
+    this.cache.invalidateCatalog(shipmentId)
+  }
+
+  subscribe(shipmentId: string, listener: CustomsDeclarationEventListener): () => void {
+    return this.cache.subscribe(shipmentId, listener)
   }
 
   // --- Writes ---
@@ -116,8 +143,8 @@ export class HttpCustomsDeclarationRepository implements CustomsDeclarationRepos
     const response = await this.write(shipmentId, () =>
       callPlatform(
         shipmentId,
-        () =>
-          this.client.post(`${declarationPath(shipmentId)}/goods/from-catalog`, {
+        () => this.client.post(`${declarationPath(shipmentId)}/goods/from-catalog`,
+          {
             body: {
               expectedRevision: request.expectedRevision,
               catalogItemIds: request.catalogItemIds,
@@ -129,7 +156,7 @@ export class HttpCustomsDeclarationRepository implements CustomsDeclarationRepos
         toGoodsImportResponse,
       ),
     )
-    await this.cache.applyCatalogImport(shipmentId, response.customsDeclaration)
+    this.cache.applyCatalogImport(shipmentId, response.customsDeclaration)
     return response
   }
 
@@ -141,8 +168,8 @@ export class HttpCustomsDeclarationRepository implements CustomsDeclarationRepos
     const response = await this.write(shipmentId, () =>
       callPlatform(
         shipmentId,
-        () =>
-          this.client.put(`${declarationPath(shipmentId)}/goods`, {
+        () => this.client.put(`${declarationPath(shipmentId)}/goods`,
+          {
             body: {
               expectedRevision: request.expectedRevision,
               items: request.items,
@@ -153,7 +180,7 @@ export class HttpCustomsDeclarationRepository implements CustomsDeclarationRepos
         toUpdateGoodsItemsResponse,
       ),
     )
-    await this.cache.applyGoodsItemsUpdate(shipmentId, response.revision, request.items)
+    this.cache.applyGoodsItemsUpdate(shipmentId, response.revision, request.items)
     return response
   }
 
