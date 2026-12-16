@@ -53,3 +53,48 @@ describe('EventEmitter', () => {
     expect(late).not.toHaveBeenCalled()
   })
 })
+
+describe('EventEmitter during delivery', () => {
+  it('skips a listener that an earlier listener unsubscribed in the same delivery', () => {
+    const emitter = new EventEmitter<string>()
+    const later = vi.fn()
+    let unsubscribeLater = () => {}
+    emitter.subscribe('a', () => unsubscribeLater())
+    unsubscribeLater = emitter.subscribe('a', later)
+
+    emitter.emit('a', 'HELLO')
+
+    expect(later).not.toHaveBeenCalled()
+  })
+
+  it('does not deliver the running event to a function subscribed again after it unsubscribed', () => {
+    const emitter = new EventEmitter<string>()
+    const calls: string[] = []
+    const listener = vi.fn((event: string) => calls.push(event))
+    let unsubscribe = () => {}
+    emitter.subscribe('a', () => {
+      unsubscribe()
+      emitter.subscribe('a', listener)
+    })
+    unsubscribe = emitter.subscribe('a', listener)
+
+    emitter.emit('a', 'FIRST')
+    expect(calls).toEqual([])
+
+    emitter.emit('a', 'SECOND')
+    expect(calls).toEqual(['SECOND'])
+  })
+
+  it('lets a stale unsubscribe leave a newer subscription of the same function alone', () => {
+    const emitter = new EventEmitter<string>()
+    const listener = vi.fn()
+    const unsubscribeOld = emitter.subscribe('a', listener)
+    unsubscribeOld()
+    emitter.subscribe('a', listener)
+
+    unsubscribeOld()
+    emitter.emit('a', 'HELLO')
+
+    expect(listener).toHaveBeenCalledTimes(1)
+  })
+})
