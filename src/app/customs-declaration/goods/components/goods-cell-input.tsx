@@ -1,29 +1,49 @@
 'use client'
 
+import { useRef } from 'react'
+
+import type { GoodsItem, GoodsItemEditField } from '@/modules/customs-declaration'
 import { COLOR } from '@/shared/ui/design-tokens'
+import { useT } from '@/app/customs-declaration/i18n/i18n'
+
+import { useGoods } from '../hooks/use-goods'
 
 interface GoodsCellInputProps {
-  value: string
+  item: GoodsItem
+  field: GoodsItemEditField
   label: string
-  invalid: boolean
   /** Shown under the cell while it is invalid; also read out by screen readers. */
   errorText: string
-  onChange: (value: string) => void
-  /** Leaving the cell is a natural moment to save what was typed. */
-  onBlur: () => void
 }
 
-/** A table cell that is an input: click and type, no edit-mode switch. */
-export function GoodsCellInput({ value, label, invalid, errorText, onChange, onBlur }: GoodsCellInputProps) {
+/** A table cell that is an input: click and type, no edit-mode switch. Leaving the cell saves what was typed. */
+export function GoodsCellInput({ item, field, label, errorText }: GoodsCellInputProps) {
+  const { valueOf, isInvalid, setField, finishField, status } = useGoods()
+  const t = useT()
+  const composing = useRef(false)
+  const invalid = isInvalid(item, field)
+  const value = valueOf(item, field)
+  const stored = item[field] ?? ''
+  const comparison = status === 'failed' && value !== stored ? t('goodsEditCurrentValue', { value: stored || '—' }) : undefined
   return (
     <div className="flex w-full flex-col gap-0.5">
       <input
         type="text"
         value={value}
         aria-label={label}
+        title={comparison}
+        aria-description={comparison}
         aria-invalid={invalid}
-        onChange={(event) => onChange(event.target.value)}
-        onBlur={onBlur}
+        onChange={(event) => setField(item, field, event.target.value)}
+        onCompositionStart={() => { composing.current = true }}
+        onCompositionEnd={() => { composing.current = false }}
+        onKeyDown={(event) => {
+          if (event.key !== 'Enter' || composing.current || event.nativeEvent.isComposing) return
+          event.preventDefault()
+          finishField(item, field)
+          event.currentTarget.blur()
+        }}
+        onBlur={() => { if (!composing.current) finishField(item, field) }}
         className="h-8 w-full rounded-[4px] border border-transparent bg-transparent px-2 text-xs outline-none"
         style={invalid ? { borderColor: COLOR.orange } : undefined}
       />

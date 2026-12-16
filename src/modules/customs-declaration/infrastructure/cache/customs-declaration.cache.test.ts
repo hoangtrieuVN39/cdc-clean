@@ -44,19 +44,28 @@ describe('CustomsDeclarationCache', () => {
     expect(reads).toBe(6)
   })
 
-  it('writes an update through to the declaration and every loaded goods page, then says so', async () => {
+  it('does not serve a still-fresh goods page from before an independently refreshed revision', async () => {
+    const { cache, advance } = setup()
+    await cache.readDeclaration('a', async () => declaration('1'))
+    advance(10)
+    await cache.readGoodsItems('a', undefined, async () => page([goodsItem('g1', 'old field')]))
+    advance(60_000)
+    await cache.readDeclaration('a', async () => declaration('2'))
+    const current = await cache.readGoodsItems('a', undefined, async () => page([goodsItem('g1', 'other editor')]))
+    expect(current.items[0].description).toBe('other editor')
+  })
+
+  it('writes the acknowledged revision and drops the cached cursor chain', async () => {
     const { cache, store, events } = setup()
     await cache.readDeclaration('a', async () => declaration('1'))
     await cache.readGoodsItems('a', { limit: 50 }, async () => page([goodsItem('g-1', 'old')], 'two'))
     await cache.readGoodsItems('a', { cursor: 'two', limit: 50 }, async () => page([goodsItem('g-2', 'kept')]))
 
-    cache.applyGoodsItemsUpdate('a', '2', [{ id: 'g-1', itemCode: 'AT-001', hsCode: null, description: 'new' }])
+    cache.applyGoodsItemsUpdate('a', '1', '2')
 
     expect(store.get<CustomsDeclaration>(cache.declarationKey('a'))?.revision).toBe('2')
-    const first = store.get<GoodsItemPage>(cache.goodsItemsKey('a', { limit: 50 }))
-    const second = store.get<GoodsItemPage>(cache.goodsItemsKey('a', { cursor: 'two', limit: 50 }))
-    expect([...(first?.items ?? []), ...(second?.items ?? [])].map((item) => item.description)).toEqual(['new', 'kept'])
-    expect(first?.items[0].itemCode).toBe('AT-001')
+    expect(store.get(cache.goodsItemsKey('a', { limit: 50 }))).toBeUndefined()
+    expect(store.get(cache.goodsItemsKey('a', { cursor: 'two', limit: 50 }))).toBeUndefined()
     expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_UPDATED', 'CATALOG_INVALIDATED'])
   })
 
@@ -65,7 +74,7 @@ describe('CustomsDeclarationCache', () => {
     await cache.readDeclaration('a', async () => declaration('1'))
     advance(60_001)
 
-    cache.applyGoodsItemsUpdate('a', '2', [])
+    cache.applyGoodsItemsUpdate('a', '1', '2')
 
     expect(store.get<CustomsDeclaration>(cache.declarationKey('a'))).toEqual(declaration('2'))
   })
@@ -74,7 +83,7 @@ describe('CustomsDeclarationCache', () => {
     const { cache, store } = setup()
     await cache.readCatalog('a', { q: 'áo', limit: 50 }, async () => emptyCatalog())
 
-    cache.applyGoodsItemsUpdate('a', '2', [])
+    cache.applyGoodsItemsUpdate('a', '1', '2')
 
     expect(store.get(cache.catalogKey('a', { q: 'áo', limit: 50 }))).toBeUndefined()
   })
@@ -84,7 +93,7 @@ describe('CustomsDeclarationCache', () => {
     await cache.readGoodsItems('a', { limit: 50 }, async () => page([goodsItem('g-1', 'old')]))
     await cache.readCatalog('a', { limit: 50 }, async () => emptyCatalog())
 
-    cache.applyCatalogImport('a', declaration('3'))
+    cache.applyCatalogImport('a', declaration('3'), { added: 1, expectedRevision: '2' })
 
     expect(store.get<CustomsDeclaration>(cache.declarationKey('a'))?.revision).toBe('3')
     expect(store.get(cache.goodsItemsKey('a', { limit: 50 }))).toBeUndefined()
@@ -97,11 +106,73 @@ describe('CustomsDeclarationCache', () => {
     let releaseGoods!: (value: GoodsItemPage) => void
     const staleGoods = cache.readGoodsItems('a', { limit: 50 }, () => new Promise((resolve) => (releaseGoods = resolve)))
 
-    cache.applyCatalogImport('a', declaration('2'))
+    cache.applyCatalogImport('a', declaration('2'), { added: 1, expectedRevision: '1' })
     releaseGoods(page([goodsItem('g-1', 'stale')]))
     await staleGoods
 
     expect(store.get(cache.goodsItemsKey('a', { limit: 50 }))).toBeUndefined()
+  })
+
+  it('leaves the cache alone and tells nobody when an import added nothing and kept the revision', async () => {
+    const { cache, store, events } = setup()
+    await cache.readDeclaration('a', async () => declaration('4'))
+    await cache.readGoodsItems('a', { limit: 50 }, async () => page([goodsItem('g-1', 'kept')]))
+    await cache.readCatalog('a', { limit: 50 }, async () => emptyCatalog())
+
+    // A late answer: the cache already holds a newer revision than the one this import was sent with.
+    cache.applyCatalogImport('a', declaration('3'), { added: 0, expectedRevision: '3' })
+
+    expect(store.get<CustomsDeclaration>(cache.declarationKey('a'))?.revision).toBe('4')
+    expect(store.get(cache.goodsItemsKey('a', { limit: 50 }))).toBeDefined()
+    expect(store.get(cache.catalogKey('a', { limit: 50 }))).toBeDefined()
+    expect(events).toEqual([])
+  })
+
+  it('does not stop a running read when an import added nothing', async () => {
+    const { cache, store } = setup()
+    let release!: (value: GoodsItemPage) => void
+    const running = cache.readGoodsItems('a', { limit: 50 }, () => new Promise((resolve) => (release = resolve)))
+
+    cache.applyCatalogImport('a', declaration('1'), { added: 0, expectedRevision: '1' })
+    release(page([goodsItem('g-1', 'fresh')]))
+    await running
+
+    expect(store.get(cache.goodsItemsKey('a', { limit: 50 }))).toBeDefined()
+  })
+
+  it('preserves the observed declaration and page when an older successful import replies', async () => {
+    const { cache, store, events } = setup()
+    await cache.readDeclaration('a', async () => declaration('3'))
+    const newerPage = await cache.readGoodsItems('a', undefined, async () => page([goodsItem('g-1', 'newer')], 'r3'))
+
+    cache.applyCatalogImport('a', declaration('2'), { added: 1, expectedRevision: '1' })
+
+    expect(store.get<CustomsDeclaration>(cache.declarationKey('a'))?.revision).toBe('3')
+    expect(store.get(cache.goodsItemsKey('a'))).toBe(newerPage)
+    expect(events).toEqual([])
+  })
+
+  it('still invalidates when an import added nothing but the revision moved', async () => {
+    const { cache, store, events } = setup()
+    await cache.readGoodsItems('a', { limit: 50 }, async () => page([goodsItem('g-1', 'old')]))
+
+    cache.applyCatalogImport('a', declaration('3'), { added: 0, expectedRevision: '2' })
+
+    expect(store.get<CustomsDeclaration>(cache.declarationKey('a'))?.revision).toBe('3')
+    expect(store.get(cache.goodsItemsKey('a', { limit: 50 }))).toBeUndefined()
+    expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_INVALIDATED', 'CATALOG_INVALIDATED'])
+  })
+
+  it('keeps another shipment untouched when an import adds rows', async () => {
+    const { cache, store } = setup()
+    await cache.readGoodsItems('b', { limit: 50 }, async () => page([goodsItem('g-1', 'b-row')]))
+    const eventsOfB: CustomsDeclarationEvent[] = []
+    cache.subscribe('b', (event) => eventsOfB.push(event))
+
+    cache.applyCatalogImport('a', declaration('2'), { added: 1, expectedRevision: '1' })
+
+    expect(store.get(cache.goodsItemsKey('b', { limit: 50 }))).toBeDefined()
+    expect(eventsOfB).toEqual([])
   })
 
   it('drops everything cached for one shipment and nothing for another', async () => {

@@ -17,6 +17,7 @@ import {
   type CustomsDeclaration,
   CustomsDeclarationGoodsLimitExceededError,
   CustomsDeclarationNotFoundError,
+  CustomsDeclarationRevisionConflictError,
   CustomsDeclarationUnavailableError,
   CustomsDeclarationValidationError,
 } from '../../domain'
@@ -80,13 +81,16 @@ export class HttpCustomsDeclarationRepository implements CustomsDeclarationRepos
   getDeclaration(shipmentId: string, signal?: AbortSignal): Promise<CustomsDeclaration> {
     return this.cache.readDeclaration(
       shipmentId,
-      (loadSignal) =>
-        callPlatform(
-          shipmentId,
-          () => this.client.get(declarationPath(shipmentId), { signal: loadSignal, transform: parseCustomsDeclaration }),
-          toCustomsDeclaration,
-        ),
+      (loadSignal) => this.fetchDeclaration(shipmentId, loadSignal),
       signal,
+    )
+  }
+
+  private fetchDeclaration(shipmentId: string, signal?: AbortSignal): Promise<CustomsDeclaration> {
+    return callPlatform(
+      shipmentId,
+      () => this.client.get(declarationPath(shipmentId), { signal, transform: parseCustomsDeclaration }),
+      toCustomsDeclaration,
     )
   }
 
@@ -140,8 +144,12 @@ export class HttpCustomsDeclarationRepository implements CustomsDeclarationRepos
   // --- Writes ---
 
   async importGoodsFromCatalog(shipmentId: string, request: GoodsImportRequest, signal?: AbortSignal): Promise<GoodsImportResponse> {
-    const response = await this.write(shipmentId, () =>
-      callPlatform(
+    const response = await this.write(shipmentId, async () => {
+      // Catalog choices were made at a particular revision. Check it without the local read cache;
+      // the POST still needs the atomic guard because a remote edit can race this GET.
+      const current = await this.fetchDeclaration(shipmentId, signal)
+      if (current.revision !== request.expectedRevision) throw new CustomsDeclarationRevisionConflictError()
+      return callPlatform(
         shipmentId,
         () => this.client.post(`${declarationPath(shipmentId)}/goods/from-catalog`,
           {
@@ -154,9 +162,12 @@ export class HttpCustomsDeclarationRepository implements CustomsDeclarationRepos
             transform: parseGoodsImportResponse,
           }),
         toGoodsImportResponse,
-      ),
-    )
-    this.cache.applyCatalogImport(shipmentId, response.customsDeclaration)
+      )
+    })
+    this.cache.applyCatalogImport(shipmentId, response.customsDeclaration, {
+      added: response.added,
+      expectedRevision: request.expectedRevision,
+    })
     return response
   }
 
@@ -180,7 +191,7 @@ export class HttpCustomsDeclarationRepository implements CustomsDeclarationRepos
         toUpdateGoodsItemsResponse,
       ),
     )
-    this.cache.applyGoodsItemsUpdate(shipmentId, response.revision, request.items)
+    this.cache.applyGoodsItemsUpdate(shipmentId, request.expectedRevision, response.revision)
     return response
   }
 

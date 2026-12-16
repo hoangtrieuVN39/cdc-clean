@@ -6,6 +6,8 @@ export interface AsyncValueState<T> {
   loading: boolean
   /** The load failed and there is no value; once a value is shown, a failed reload keeps it. */
   error: unknown
+  /** The latest reload failure, including when an older value remains visible. */
+  reloadError: unknown
   /** Loads again, keeping the value shown until the new one lands. */
   reload: () => void
 }
@@ -15,10 +17,11 @@ interface ValueState<T> {
   value: T | undefined
   running: boolean
   error: unknown
+  reloadError: unknown
 }
 
 function initialState<T>(key: string): ValueState<T> {
-  return { key, value: undefined, running: true, error: null }
+  return { key, value: undefined, running: true, error: null, reloadError: null }
 }
 
 /**
@@ -38,7 +41,7 @@ export function useAsyncValue<T>(key: string, load: (signal: AbortSignal) => Pro
     const controller = new AbortController()
     const previous = run.current
     run.current = controller
-    setState((current) => ({ ...current, running: true, error: null }))
+    setState((current) => ({ ...current, running: true, error: null, reloadError: null }))
 
     const pending = loadRef.current(controller.signal)
     previous?.abort()
@@ -46,12 +49,12 @@ export function useAsyncValue<T>(key: string, load: (signal: AbortSignal) => Pro
       (value) => {
         if (run.current !== controller) return
         run.current = null
-        setState((current) => ({ ...current, value, running: false }))
+        setState((current) => ({ ...current, value, running: false, error: null, reloadError: null }))
       },
       (error: unknown) => {
         if (run.current !== controller) return
         run.current = null
-        setState((current) => ({ ...current, running: false, error }))
+        setState((current) => ({ ...current, running: false, error, reloadError: error }))
       },
     )
   }, [])
@@ -72,6 +75,7 @@ export function useAsyncValue<T>(key: string, load: (signal: AbortSignal) => Pro
     value: current.value,
     loading: current.value === undefined && current.running,
     error: current.value === undefined ? current.error : null,
+    reloadError: current.reloadError,
     reload,
   }
 }

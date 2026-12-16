@@ -82,7 +82,7 @@ function createHttpFixture(cache: CustomsDeclarationCache): CustomsDeclarationAd
           })
           added += 1
         }
-        shipment.revision += 1
+        if (added > 0) shipment.revision += 1
         return Response.json({
           id: shipment.id,
           shipmentId: shipment.shipmentId,
@@ -164,7 +164,7 @@ describe.each(adapters)('$name customs declaration contract', ({ create }) => {
     expect((await repository.listGoodsItems('b')).items[0].description).toBe('Áo thun cotton')
   })
 
-  it('writes updateGoodsItems through to the cached declaration and goods pages', async () => {
+  it('writes the acknowledged revision and rebuilds the goods list from the repository', async () => {
     const { repository, events, loadShipment, cachedDeclaration, cachedGoods } = setup()
     await loadShipment('a')
 
@@ -175,7 +175,8 @@ describe.each(adapters)('$name customs declaration contract', ({ create }) => {
 
     expect(response.revision).toBe('2')
     expect(cachedDeclaration('a')?.revision).toBe('2')
-    expect(cachedGoods('a')?.[0].description).toBe('Áo mới')
+    expect(cachedGoods('a')).toBeUndefined()
+    expect((await repository.listGoodsItems('a', { limit: 50 })).items[0].description).toBe('Áo mới')
     expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_UPDATED', 'CATALOG_INVALIDATED'])
   })
 
@@ -250,6 +251,23 @@ describe.each(adapters)('$name customs declaration contract', ({ create }) => {
     expect(reloadedGoods.items.map((item) => item.itemCode)).toContain('QJ-002')
     const catalogAfter = await repository.listGoodsCatalog('a', { q: 'QJ-002', limit: 50 })
     expect(catalogAfter.items[0].inDeclaration).toBe(true)
+  })
+
+  it('importGoodsFromCatalog that adds nothing keeps the revision, the cache and the subscribers as they were', async () => {
+    const { repository, store, cache, events, loadShipment, cachedDeclaration, cachedGoods } = setup()
+    await loadShipment('a')
+    await repository.listGoodsCatalog('a', { q: 'AT-001', limit: 50 })
+    events.length = 0
+
+    const response = await repository.importGoodsFromCatalog('a', { expectedRevision: '1', catalogItemIds: ['cat-1', 'cat-missing'] })
+
+    expect(response.added).toBe(0)
+    expect(response.customsDeclaration.revision).toBe('1')
+    expect(response.notFound).toEqual(['cat-missing'])
+    expect(cachedDeclaration('a')?.revision).toBe('1')
+    expect(cachedGoods('a')).toBeDefined()
+    expect(store.get(cache.catalogKey('a', { q: 'AT-001', limit: 50 }))).toBeDefined()
+    expect(events).toEqual([])
   })
 
   it('rejects importGoodsFromCatalog on revision conflict and invalidates the shipment', async () => {

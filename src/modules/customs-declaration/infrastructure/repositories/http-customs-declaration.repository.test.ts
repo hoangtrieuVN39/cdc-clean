@@ -79,9 +79,16 @@ describe('HttpCustomsDeclarationRepository', () => {
     expect(fetch).toHaveBeenCalledTimes(1)
   })
 
-  it('writes a save through to the cache, so the next reads need no Platform call', async () => {
+  it('writes the acknowledged revision but fetches the goods page again after a save', async () => {
+    let saved = false
     const { repo, events, fetch } = setup(async (input, init) => {
-      if (init?.method === 'PUT') return jsonResponse(200, { revision: '2' })
+      if (init?.method === 'PUT') {
+        saved = true
+        return jsonResponse(200, { revision: '2' })
+      }
+      if (input.includes('/goods') && saved) {
+        return jsonResponse(200, { items: [], nextCursor: 'new-cursor' })
+      }
       return jsonResponse(200, input.includes('/goods') ? goodsItemsPayload() : declarationPayload('1'))
     })
     await repo.getDeclaration('ship-1')
@@ -94,9 +101,51 @@ describe('HttpCustomsDeclarationRepository', () => {
     })
 
     expect((await repo.getDeclaration('ship-1')).revision).toBe('2')
-    expect((await repo.listGoodsItems('ship-1', { limit: 50 })).items[0].description).toBe('Áo mới')
-    expect(fetch.mock.calls.map(([, init]) => init?.method)).toEqual(['PUT'])
+    expect((await repo.listGoodsItems('ship-1', { limit: 50 })).nextCursor).toBe('new-cursor')
+    expect(fetch.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['PUT', 'GET'])
     expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_UPDATED', 'CATALOG_INVALIDATED'])
+  })
+
+  it('does not replace R3 or its cached cursor when the R2 save acknowledgement arrives late', async () => {
+    const ack = Promise.withResolvers<Response>()
+    let revision = '1'
+    const { repo, fetch, advance, events } = setup(async (input, init) => {
+      if (init?.method === 'PUT') return ack.promise
+      if (input.includes('/goods')) return jsonResponse(200, { ...goodsItemsPayload('Read under R3'), nextCursor: 'r3-cursor' })
+      return jsonResponse(200, declarationPayload(revision))
+    })
+    await repo.getDeclaration('ship-1')
+    const saving = repo.updateGoodsItems('ship-1', { expectedRevision: '1', items: [] })
+
+    revision = '3'
+    advance(60_001)
+    expect((await repo.getDeclaration('ship-1')).revision).toBe('3')
+    await repo.listGoodsItems('ship-1', { limit: 50 })
+    fetch.mockClear()
+
+    ack.resolve(jsonResponse(200, { revision: '2' }))
+    await expect(saving).resolves.toEqual({ revision: '2' })
+    expect((await repo.getDeclaration('ship-1')).revision).toBe('3')
+    expect((await repo.listGoodsItems('ship-1', { limit: 50 })).nextCursor).toBe('r3-cursor')
+    expect(fetch).not.toHaveBeenCalled()
+    expect(events).toEqual([])
+  })
+
+  it('checks an external revision change before sending a catalog import against a fresh cached revision', async () => {
+    let revision = '1'
+    const { repo, fetch, events } = setup(async (_input, init) => init?.method === 'POST'
+      ? jsonResponse(409, { code: 'REVISION_CONFLICT' })
+      : jsonResponse(200, declarationPayload(revision)))
+    await repo.getDeclaration('ship-1')
+    revision = '2'
+    fetch.mockClear()
+
+    await expect(repo.importGoodsFromCatalog('ship-1', {
+      expectedRevision: '1', catalogItemIds: ['cat-1'],
+    })).rejects.toMatchObject({ name: 'CustomsDeclarationRevisionConflictError' })
+    expect(fetch.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET'])
+    expect(events).toContain('CATALOG_INVALIDATED')
+    expect((await repo.getDeclaration('ship-1')).revision).toBe('2')
   })
 
   it.each([

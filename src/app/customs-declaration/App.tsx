@@ -2,6 +2,7 @@
 
 import type { AppCore } from '@logiup/frontend-core'
 import { AppCoreProvider } from '@logiup/frontend-core/react'
+import { useState } from 'react'
 
 import { GoodsSection } from './goods'
 import { I18nProvider } from './i18n/i18n'
@@ -11,11 +12,14 @@ import { I18nProvider } from './i18n/i18n'
  * providers. No logic.
  */
 export default function App({ app, shipmentId }: { app: AppCore; shipmentId: string }) {
+  const [activeShipment, setActiveShipment] = useState(shipmentId)
+  const [unconfirmedImports] = useState(() => new Set<string>())
   return (
     <AppCoreProvider app={app}>
       <I18nProvider>
-        {/* A new shipment starts a clean workflow: no old drafts, in-flight save or open import dialog. */}
-        <GoodsSection key={shipmentId} shipmentId={shipmentId} />
+        <GoodsSection key={activeShipment} shipmentId={activeShipment}
+          requestedShipment={shipmentId} onSwitchShipment={setActiveShipment}
+          unconfirmedImports={unconfirmedImports} />
       </I18nProvider>
     </AppCoreProvider>
   )

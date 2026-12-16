@@ -47,6 +47,18 @@ describe('goods catalog selection', () => {
     expect(sameIds(reloaded.selectedIds, reloaded.initialIds)).toBe(false)
   })
 
+  it('removes an automatic selection when the fresh marker turns false but preserves a deliberate selection', () => {
+    const loaded = absorbCatalogItems(EMPTY_SELECTION, ITEMS)
+    const unmarked = [item('b', 'Quần jean', 'QJ-002', false)]
+    const refreshed = absorbCatalogItems(loaded, unmarked)
+    expect(refreshed.selectedIds.has('b')).toBe(false)
+    expect(refreshed.initialIds.has('b')).toBe(false)
+    const deliberate = toggleId(toggleId(loaded, 'b'), 'b')
+    const refreshedDeliberate = absorbCatalogItems(deliberate, unmarked)
+    expect(refreshedDeliberate.selectedIds.has('b')).toBe(true)
+    expect(refreshedDeliberate.initialIds.has('b')).toBe(false)
+  })
+
   it('keeps Platform order on "Tất cả" and follows the live checkboxes on "Chưa chọn"', () => {
     const selection = absorbCatalogItems(EMPTY_SELECTION, ITEMS)
     expect(ids(visibleCatalogItems(ITEMS, selection, 'ALL', ''))).toEqual(['a', 'b', 'c'])

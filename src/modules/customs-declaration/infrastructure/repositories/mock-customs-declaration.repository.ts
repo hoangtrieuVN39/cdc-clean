@@ -145,10 +145,13 @@ export class MockCustomsDeclarationRepository implements CustomsDeclarationRepos
         }),
     )
     state.goodsItems.push(...added)
-    state.revision += 1
+    if (added.length > 0) state.revision += 1
 
     const customsDeclaration = this.declaration(shipmentId, state)
-    this.cache.applyCatalogImport(shipmentId, customsDeclaration)
+    this.cache.applyCatalogImport(shipmentId, customsDeclaration, {
+      added: added.length,
+      expectedRevision: request.expectedRevision,
+    })
 
     return {
       customsDeclaration,
@@ -184,7 +187,7 @@ export class MockCustomsDeclarationRepository implements CustomsDeclarationRepos
     state.revision += 1
 
     const nextRevision = String(state.revision)
-    this.cache.applyGoodsItemsUpdate(shipmentId, nextRevision, request.items)
+    this.cache.applyGoodsItemsUpdate(shipmentId, request.expectedRevision, nextRevision)
 
     return { revision: nextRevision }
   }
