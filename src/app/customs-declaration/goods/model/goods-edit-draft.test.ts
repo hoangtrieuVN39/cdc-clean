@@ -57,9 +57,8 @@ describe('goods edit draft', () => {
   })
 
   it('keeps reverting to the original value while a different value is in flight', () => {
-    const inFlight = new Map([['g1', { id: 'g1', itemCode: 'AT-001', hsCode: '61091000', description: 'Mới' }]])
-    const edited = setDraftField(EMPTY_DRAFTS, first, 'description', 'Mới', inFlight)
-    const reverted = setDraftField(edited, first, 'description', 'Áo thun', inFlight)
+    const edited = setDraftField(EMPTY_DRAFTS, first, 'description', 'Mới', true)
+    const reverted = setDraftField(edited, first, 'description', 'Áo thun', true)
     expect(reverted.get('g1')).toEqual({ description: 'Áo thun' })
     const saved = [new GoodsItem({ id: 'g1', position: 1, itemCode: 'AT-001', hsCode: '61091000', description: 'Mới' })]
     expect(pruneUnchangedDrafts(reverted, saved).get('g1')).toEqual({ description: 'Áo thun' })

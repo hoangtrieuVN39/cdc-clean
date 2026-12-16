@@ -6,10 +6,18 @@ export interface CursorPage<TItem> {
   nextCursor: string | null
 }
 
-export type LoadCursorPage<TItem> = (cursor: string | undefined, signal: AbortSignal) => Promise<CursorPage<TItem>>
+export type LoadCursorPage<TItem> = (
+  cursor: string | undefined,
+  signal: AbortSignal,
+  previousPage?: CursorPage<TItem>,
+) => Promise<CursorPage<TItem>>
 
 export interface CursorPagesState<TItem> {
   items: TItem[]
+  /** The most recent successful list, not a previous list for a different key. */
+  pages: readonly CursorPage<TItem>[] | null
+  refreshing: boolean
+  refreshError: unknown
   /** Nothing to show yet: the first page is loading. */
   loading: boolean
   /** The first page failed and nothing is shown; once rows are shown, a failed reload keeps them. */
@@ -50,7 +58,7 @@ async function readFromStart<TItem>(load: LoadCursorPage<TItem>, count: number, 
   const pages: CursorPage<TItem>[] = []
   let cursor: string | undefined
   do {
-    const page = await load(cursor, signal)
+    const page = await load(cursor, signal, pages.at(-1))
     pages.push(page)
     cursor = page.nextCursor ?? undefined
   } while (cursor !== undefined && pages.length < count)
@@ -116,12 +124,13 @@ export function useCursorPages<TItem>(key: string, loadPage: LoadCursorPage<TIte
   }, [key, loadList])
 
   const loadMore = useCallback(() => {
-    const cursor = pagesRef.current?.at(-1)?.nextCursor
+    const previousPage = pagesRef.current?.at(-1)
+    const cursor = previousPage?.nextCursor
     if (!cursor || moreRun.current || listRun.current) return
     const controller = new AbortController()
     moreRun.current = controller
     setState((current) => ({ ...current, loadingMore: true, loadMoreError: null }))
-    loadRef.current(cursor, controller.signal).then(
+    loadRef.current(cursor, controller.signal, previousPage).then(
       (page) => {
         if (moreRun.current !== controller) return
         moreRun.current = null
@@ -154,6 +163,9 @@ export function useCursorPages<TItem>(key: string, loadPage: LoadCursorPage<TIte
 
   return {
     items,
+    pages: current.pages,
+    refreshing: current.listing,
+    refreshError: current.error,
     loading: current.pages === null && current.listing,
     error: current.pages === null ? current.error : null,
     loadingMore: current.loadingMore,

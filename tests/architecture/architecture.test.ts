@@ -33,21 +33,27 @@ const FILES: SourceFile[] = walk(SRC).map((full) => {
 const isTest = (file: SourceFile) => /\.test\.tsx?$/.test(file.path) || /\/__(fixtures|contract)__\//.test(file.path)
 const isTestingKit = (path: string) => /\.testing(\.tsx?)?$/.test(path)
 
-/** Resolves an import to a src-relative posix path ('' for packages). */
+/** Resolves an import to a src-relative, extension-stripped posix path ('' for packages); a directory resolves to its index file. */
 function target(file: SourceFile, specifier: string): string {
-  if (specifier.startsWith('@/')) return specifier.slice(2)
-  if (!specifier.startsWith('.')) return ''
-  const parts = file.path.split('/').slice(0, -1)
-  for (const segment of specifier.split('/')) {
-    if (segment === '..') parts.pop()
-    else if (segment !== '.') parts.push(segment)
+  let path: string
+  if (specifier.startsWith('@/')) path = specifier.slice(2)
+  else if (!specifier.startsWith('.')) return ''
+  else {
+    const parts = file.path.split('/').slice(0, -1)
+    for (const segment of specifier.split('/')) {
+      if (segment === '..') parts.pop()
+      else if (segment !== '.') parts.push(segment)
+    }
+    path = parts.join('/')
   }
-  return parts.join('/')
+  const exists = (candidate: string) => FILES.some((source) => source.path.replace(/\.tsx?$/, '') === candidate)
+  path = path.replace(/\.tsx?$/, '')
+  return exists(path) ? path : exists(`${path}/index`) ? `${path}/index` : path
 }
 
 const moduleOf = (path: string) => path.match(/^modules\/([^/]+)/)?.[1]
 const layerOf = (path: string) => path.match(/^modules\/[^/]+\/(domain|application|infrastructure)(\/|$)/)?.[1]
-const inAppDi = (path: string) => path.startsWith('app/di/')
+const inAppDi = (path: string) => /^app\/di(\/|$)/.test(path)
 const inModuleDi = (path: string) => /^modules\/[^/]+\/di(\/|$)/.test(path)
 const inDi = (path: string) => inAppDi(path) || inModuleDi(path) || path.startsWith('shared/di/')
 const isAppRoot = (path: string) => /^app\/customs-declaration\/App\.tsx$/.test(path)
@@ -58,10 +64,24 @@ const WORKFLOW_COMPONENTS: Readonly<Record<string, true>> = {
 }
 const isWorkflowComponent = (path: string) => WORKFLOW_COMPONENTS[path.replace(/\.tsx$/, '')] === true
 const isGoodsView = (path: string) => FILES.some((file) => /^app\/customs-declaration\/goods\//.test(file.path) && file.path === path && file.path.endsWith('.tsx'))
+const isWorkflowTarget = (resolved: string) => isWorkflowComponent(resolved) || resolved === 'app/customs-declaration/goods/index'
 /** React hooks (`use-*`) and pure view models (`model/`). */
 const isInHooksOrModelFolder = (path: string) => /^app\/.+\/(hooks|model)\//.test(path)
 /** Only React hooks hold data-layer state; presentational components may still import pure models (`model/`). */
 const isAppHook = (path: string) => /^app\/.+\/hooks\/use-[^/]+$/.test(path)
+const GOODS_PATH = 'app/customs-declaration/goods/'
+const isDataHook = (path: string) => /^(?:app\/.+|shared)\/hooks\/use-[^/]+$/.test(path)
+function allowedHookFor(leaf: string): string {
+  return leaf.startsWith(`${GOODS_PATH}components/goods-catalog-import/`)
+    ? `${GOODS_PATH}components/goods-catalog-import/hooks/use-catalog`
+    : `${GOODS_PATH}hooks/use-goods`
+}
+
+function forbiddenLeafImport(leaf: string, specifier: string, resolved: string): boolean {
+  const path = resolved.replace(/\.tsx?$/, '')
+  return specifier.startsWith('@logiup/frontend-core') || inDi(resolved) || (isDataHook(path) && path !== allowedHookFor(leaf))
+}
+
 
 function violations(
   predicate: (file: SourceFile, specifier: string, resolved: string) => boolean,
@@ -73,6 +93,30 @@ function violations(
 }
 
 describe('architecture rules', () => {
+  it('resolves aliases and relative imports against real files, directory index included', () => {
+    const file: SourceFile = { path: 'app/customs-declaration/goods/components/x.tsx', text: '', imports: [] }
+    expect(target(file, '@/app/di')).toBe('app/di/index')
+    expect(target(file, '@/app/di/index')).toBe('app/di/index')
+    expect(target(file, '../../../di')).toBe('app/di/index')
+    expect(target(file, '../hooks/use-goods')).toBe('app/customs-declaration/goods/hooks/use-goods')
+    expect(target(file, '@/app/di/index.ts')).toBe('app/di/index')
+    expect(target(file, '@/modules/customs-declaration/index.ts')).toBe('modules/customs-declaration/index')
+    expect(target(file, '../hooks/use-goods.ts')).toBe('app/customs-declaration/goods/hooks/use-goods')
+    expect(target(file, '@/app/digest')).toBe('app/digest')
+    expect(target(file, 'react')).toBe('')
+    expect(inAppDi(target(file, '@/app/di'))).toBe(true)
+    expect(inDi(target(file, '@/app/di'))).toBe(true)
+    expect(inAppDi(target(file, '@/app/digest'))).toBe(false)
+  })
+
+  it('treats the goods barrel, resolved by target(), as a workflow import', () => {
+    const leaf: SourceFile = { path: `${GOODS_PATH}components/goods-table.tsx`, text: '', imports: [] }
+    expect(target(leaf, '@/app/customs-declaration/goods')).toBe('app/customs-declaration/goods/index')
+    expect(isWorkflowTarget(target(leaf, '@/app/customs-declaration/goods'))).toBe(true)
+    expect(isWorkflowTarget(target(leaf, '../../goods'))).toBe(true)
+    expect(isWorkflowTarget(target(leaf, '../hooks/use-goods'))).toBe(false)
+  })
+
   it('domain imports only its own domain, and no package', () => {
     expect(
       violations((file, _specifier, resolved) => {
@@ -108,7 +152,7 @@ describe('architecture rules', () => {
         (file, _specifier, resolved) => {
           const ctx = moduleOf(resolved)
           if (!ctx || moduleOf(file.path) === ctx) return false
-          return resolved !== `modules/${ctx}`
+          return resolved !== `modules/${ctx}/index`
         },
         () => true,
       ),
@@ -153,20 +197,54 @@ describe('architecture rules', () => {
     expect(offenders).toEqual([])
   })
 
-  it('leaf views take props only: no DI or data hooks', () => {
+  it('leaf data-hook predicate allows only the matching context hook', () => {
+    const goodsLeaf = `${GOODS_PATH}components/goods-table.tsx`
+    const catalogLeaf = `${GOODS_PATH}components/goods-catalog-import/goods-catalog-columns.tsx`
+    const goodsHook = `${GOODS_PATH}hooks/use-goods.tsx`
+    const catalogHook = `${GOODS_PATH}components/goods-catalog-import/hooks/use-catalog.tsx`
+
+    expect(forbiddenLeafImport(goodsLeaf, '@/app/customs-declaration/goods/hooks/use-goods', goodsHook)).toBe(false)
+    expect(forbiddenLeafImport(catalogLeaf, '@/app/customs-declaration/goods/components/goods-catalog-import/hooks/use-catalog', catalogHook)).toBe(false)
+
+    for (const hook of [
+      `${GOODS_PATH}hooks/use-goods-edit.tsx`,
+      `${GOODS_PATH}hooks/use-goods-items.tsx`,
+      `${GOODS_PATH}hooks/use-goods-catalog-import.tsx`,
+      'shared/hooks/use-cursor-pages.tsx',
+      'shared/hooks/use-async-value.tsx',
+    ]) {
+      expect(forbiddenLeafImport(goodsLeaf, `@/${hook}`, hook)).toBe(true)
+    }
+
+    expect(forbiddenLeafImport(goodsLeaf, '@/app/di', 'app/di/index')).toBe(true)
+    expect(forbiddenLeafImport(goodsLeaf, '@logiup/frontend-core/react', '')).toBe(true)
+  })
+
+  it('leaf data-hook predicate rejects cross-context hooks', () => {
+    const goodsLeaf = `${GOODS_PATH}components/goods-table.tsx`
+    const catalogLeaf = `${GOODS_PATH}components/goods-catalog-import/goods-catalog-columns.tsx`
+    const goodsHook = `${GOODS_PATH}hooks/use-goods.tsx`
+    const catalogHook = `${GOODS_PATH}components/goods-catalog-import/hooks/use-catalog.tsx`
+
+    expect(forbiddenLeafImport(goodsLeaf, '@/app/customs-declaration/goods/components/goods-catalog-import/hooks/use-catalog', catalogHook)).toBe(true)
+    expect(forbiddenLeafImport(catalogLeaf, '@/app/customs-declaration/goods/hooks/use-goods', goodsHook)).toBe(true)
+  })
+
+  it('leaf views use only their local context hook: no DI or other data hooks', () => {
     expect(
       violations(
-        (_file, specifier, resolved) =>
-          specifier.startsWith('@logiup/frontend-core') || inDi(resolved) || isAppHook(resolved.replace(/\.tsx?$/, '')),
+        (file, specifier, resolved) => forbiddenLeafImport(file.path, specifier, resolved),
         (file) => !isTest(file) && isGoodsView(file.path) && !isWorkflowComponent(file.path),
       ),
     ).toEqual([])
   })
 
+
+
   it('leaf views do not import workflow components', () => {
     expect(
       violations(
-        (_file, _specifier, resolved) => isWorkflowComponent(resolved) || resolved === 'app/customs-declaration/goods',
+        (_file, _specifier, resolved) => isWorkflowTarget(resolved),
         (file) => !isTest(file) && isGoodsView(file.path) && !isWorkflowComponent(file.path),
       ),
     ).toEqual([])

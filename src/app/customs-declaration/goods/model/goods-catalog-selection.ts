@@ -33,9 +33,13 @@ export function absorbCatalogItems(selection: GoodsCatalogSelection, items: Good
   const selectedIds = new Set(selection.selectedIds)
   for (const item of items) {
     known.set(item.id, item)
-    if (!item.inDeclaration || initialIds.has(item.id)) continue
-    initialIds.add(item.id)
-    if (!selection.touchedIds.has(item.id)) selectedIds.add(item.id)
+    if (item.inDeclaration) {
+      initialIds.add(item.id)
+      if (!selection.touchedIds.has(item.id)) selectedIds.add(item.id)
+    } else {
+      initialIds.delete(item.id)
+      if (!selection.touchedIds.has(item.id)) selectedIds.delete(item.id)
+    }
   }
   return { ...selection, known, initialIds, selectedIds }
 }

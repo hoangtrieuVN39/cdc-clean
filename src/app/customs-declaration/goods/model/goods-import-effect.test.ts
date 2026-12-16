@@ -44,14 +44,21 @@ describe('goodsImportEffect', () => {
   it.each<[string, GoodsImportResult, string]>([
     ['the goods limit', failed(new CustomsDeclarationGoodsLimitExceededError()), 'Vượt quá số dòng tối đa cho phép.'],
     ['a validation error', failed(new CustomsDeclarationValidationError('HS sai')), 'Dữ liệu không hợp lệ: HS sai'],
-    ['any other failure', failed(new Error('boom')), 'Không import được từ danh mục. Vui lòng thử lại.'],
+    [
+      'any other failure',
+      failed(new Error('boom')),
+      'Không import được từ danh mục. Hãy kiểm tra lại danh sách đã chọn trước khi thử lại.',
+    ],
   ])('keeps the dialog open with one error toast for %s', (_label, outcome, message) => {
     expect(goodsImportEffect(outcome, t)).toEqual({ toast: { tone: 'error', message }, close: false })
   })
 
   it('shows a conflict toast and keeps the dialog open', () => {
     expect(goodsImportEffect(failed(new CustomsDeclarationRevisionConflictError()), t)).toEqual({
-      toast: { tone: 'error', message: 'Tờ khai vừa được cập nhật ở nơi khác. Đã tải lại, vui lòng thử lại.' },
+      toast: {
+        tone: 'error',
+        message: 'Tờ khai vừa được cập nhật ở nơi khác. Hãy đối chiếu và chọn lại trước khi thêm.',
+      },
       close: false,
     })
   })

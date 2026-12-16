@@ -15,34 +15,16 @@ import { useMemo } from 'react'
 import type { GoodsItem, GoodsItemEditField } from '@/modules/customs-declaration'
 import { COLOR } from '@/shared/ui/design-tokens'
 import { useT } from '@/app/customs-declaration/i18n/i18n'
+import { useGoods } from '../hooks/use-goods'
 
 import { GoodsCellInput } from './goods-cell-input'
 import { LoadMoreError } from './load-more-error'
 import { HEADER_ROW_HEIGHT_PX, HEADER_ROW_STYLE, HEADER_TEXT_CLASS, ROW_CLASS } from './table-style'
 
-/** What the editable cells need; the feature's edit state hands it down, the table never owns it. */
-export interface GoodsTableEditor {
-  valueOf: (item: GoodsItem, field: GoodsItemEditField) => string
-  isInvalid: (item: GoodsItem, field: GoodsItemEditField) => boolean
-  onChange: (item: GoodsItem, field: GoodsItemEditField, value: string) => void
-  onBlur: () => void
-}
-
-export interface GoodsTableProps {
-  editor: GoodsTableEditor
-  items: GoodsItem[]
-  loading: boolean
-  loadError: unknown
-  onRetry: () => void
-  hasMore: boolean
-  loadingMore: boolean
-  loadMoreError: unknown
-  onLoadMore: () => void
-}
-
 /** The declaration's goods rows. Item code, HS code and description are inputs; the next page loads as the user nears the bottom. */
-export function GoodsTable({ items, editor, loading, loadError, onRetry, hasMore, loadingMore, loadMoreError, onLoadMore }: GoodsTableProps) {
+export function GoodsTable() {
   const t = useT()
+  const { items, loading, error: loadError, reload, hasMore, loadingMore, loadMoreError, loadMore } = useGoods()
 
   const columns = useMemo<DataTableColumn<GoodsItem>[]>(() => {
     const editable = (
@@ -55,12 +37,10 @@ export function GoodsTable({ items, editor, loading, loadError, onRetry, hasMore
       width,
       render: (item) => (
         <GoodsCellInput
-          value={editor.valueOf(item, field)}
+          item={item}
+          field={field}
           label={t('goodsEditCellLabel', { column: t(headerKey), position: item.position })}
-          invalid={editor.isInvalid(item, field)}
           errorText={t('goodsEditHsCodeInvalid')}
-          onChange={(value) => editor.onChange(item, field, value)}
-          onBlur={editor.onBlur}
         />
       ),
     })
@@ -75,9 +55,9 @@ export function GoodsTable({ items, editor, loading, loadError, onRetry, hasMore
       editable('hsCode', 'goodsColumnHsCode', '15%'),
       editable('description', 'goodsColumnDescription', '64%'),
     ]
-  }, [t, editor])
+  }, [t])
 
-  if (loadError !== null && loadError !== undefined) {
+  if (items.length === 0 && loadError !== null && loadError !== undefined) {
     return (
       <div
         role="alert"
@@ -87,7 +67,7 @@ export function GoodsTable({ items, editor, loading, loadError, onRetry, hasMore
         <p className="text-sm">{t('goodsLoadFailed')}</p>
         <button
           type="button"
-          onClick={onRetry}
+          onClick={reload}
           className="cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-bold"
           style={{ borderColor: COLOR.orange }}
         >
@@ -110,7 +90,7 @@ export function GoodsTable({ items, editor, loading, loadError, onRetry, hasMore
           estimatedRowHeight={44}
           hasMore={hasMore}
           isLoadingMore={loadingMore}
-          onEndReached={onLoadMore}
+          onEndReached={loadMore}
           loadingMoreLabel={t('goodsLoadingMore')}
           rowClassName={() => ROW_CLASS}
           headerRowStyle={HEADER_ROW_STYLE}
@@ -128,7 +108,7 @@ export function GoodsTable({ items, editor, loading, loadError, onRetry, hasMore
           }
         />
       </div>
-      {loadMoreError !== null && loadMoreError !== undefined && <LoadMoreError onRetry={onLoadMore} />}
+      {loadMoreError !== null && loadMoreError !== undefined && <LoadMoreError />}
     </TooltipProvider>
   )
 }

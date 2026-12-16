@@ -15,7 +15,7 @@ export type GoodsDrafts = ReadonlyMap<string, Readonly<Partial<Record<GoodsItemE
 
 export const EMPTY_DRAFTS: GoodsDrafts = new Map()
 
-const savedValue = (item: GoodsItem, field: GoodsItemEditField): string => item[field] ?? ''
+const savedValue = (item: UpdateGoodsItemInput, field: GoodsItemEditField): string => item[field] ?? ''
 
 /** VIEW MODEL: what the cell shows — the typed text, else the saved value. */
 export function draftValue(drafts: GoodsDrafts, item: GoodsItem, field: GoodsItemEditField): string {
@@ -24,14 +24,14 @@ export function draftValue(drafts: GoodsDrafts, item: GoodsItem, field: GoodsIte
 
 /**
  * Records typed text; typing the saved value back drops the draft so the row stops counting as changed,
- * unless an in-flight save is about to commit a different value for that field.
+ * unless a queued or in-flight write can still change the stored value.
  */
 export function setDraftField(
   drafts: GoodsDrafts,
-  item: GoodsItem,
+  item: UpdateGoodsItemInput,
   field: GoodsItemEditField,
   value: string,
-  inFlight?: ReadonlyMap<string, UpdateGoodsItemInput>,
+  hasPendingWrite = false,
 ): GoodsDrafts {
   const next = new Map(drafts)
   const row = { ...next.get(item.id) }
@@ -39,10 +39,7 @@ export function setDraftField(
   const normalized = normalizeGoodsItemEditValue(value)
   const matchesSaved = normalized === normalizeGoodsItemEditValue(savedValue(item, field))
   
-  const pending = inFlight?.get(item.id)
-  const matchesInFlight = pending === undefined || normalized === pending[field]
-  
-  if (matchesSaved && matchesInFlight) delete row[field]
+  if (matchesSaved && !hasPendingWrite) delete row[field]
   else row[field] = value
 
   if (Object.keys(row).length === 0) next.delete(item.id)

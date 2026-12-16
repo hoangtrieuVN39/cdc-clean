@@ -9,9 +9,8 @@ import type {
   GoodsCatalogPageRequest,
   GoodsItemPage,
   GoodsItemPageRequest,
-  UpdateGoodsItemInput,
 } from '../../application'
-import { CustomsDeclaration, GoodsItem } from '../../domain'
+import { CustomsDeclaration } from '../../domain'
 
 /** A read result answers the next reads for this long; the catalogue changes rarely but is searched often. */
 const DECLARATION_POLICY: ReadPolicy = { freshMs: 60_000 }
@@ -19,22 +18,6 @@ const GOODS_ITEMS_POLICY: ReadPolicy = { freshMs: 60_000 }
 const CATALOG_POLICY: ReadPolicy = { freshMs: 30_000 }
 
 const ROOT = 'customs-declaration'
-
-function patchItems(items: GoodsItem[], updates: ReadonlyMap<string, UpdateGoodsItemInput>): GoodsItem[] {
-  if (!items.some((item) => updates.has(item.id))) return items
-  return items.map((item) => {
-    const update = updates.get(item.id)
-    return update
-      ? new GoodsItem({
-          id: item.id,
-          position: item.position,
-          itemCode: update.itemCode,
-          hsCode: update.hsCode,
-          description: update.description,
-        })
-      : item
-  })
-}
 
 /**
  * The customs-declaration slice of the read cache: its keys, how long each read stays fresh, how each
@@ -48,7 +31,7 @@ export class CustomsDeclarationCache {
    * Declaration id of each shipment read so far. A save answers only with the new revision; with the id
    * it can still be cached after the read entry expired, so the screen sees the save without a new read.
    */
-  private readonly declarationIds = new Map<string, string>()
+  private readonly declarations = new Map<string, CustomsDeclaration>()
 
   constructor(
     clock: Clock,
@@ -86,8 +69,16 @@ export class CustomsDeclarationCache {
 
   readDeclaration(shipmentId: string, load: CacheLoad<CustomsDeclaration>, signal?: AbortSignal): Promise<CustomsDeclaration> {
     const remember: CacheLoad<CustomsDeclaration> = async (loadSignal) => {
+      const previous = this.declarations.get(shipmentId)
       const declaration = await load(loadSignal)
-      this.declarationIds.set(shipmentId, declaration.id)
+      if (!loadSignal.aborted && this.declarations.get(shipmentId) === previous) {
+        if (previous?.revision !== declaration.revision || previous.id !== declaration.id) {
+          // A newly observed revision cannot lend its authority to a cached page from before it.
+          this.store.clear(this.goodsItemsPrefix(shipmentId))
+          this.store.clear(this.catalogPrefix(shipmentId))
+        }
+        this.declarations.set(shipmentId, declaration)
+      }
       return declaration
     }
     return this.store.read(this.declarationKey(shipmentId), remember, DECLARATION_POLICY, signal)
@@ -113,23 +104,36 @@ export class CustomsDeclarationCache {
 
   // --- Writes ---
 
-  /** Writes the new revision and edited rows into the cache; the catalogue's markers may have moved. */
-  applyGoodsItemsUpdate(shipmentId: string, revision: string, items: readonly UpdateGoodsItemInput[]): void {
-    const updates = new Map(items.map((item) => [item.id, item]))
-    const declarationId = this.declarationIds.get(shipmentId)
-    if (declarationId === undefined) this.store.clear(this.declarationKey(shipmentId))
-    else this.store.set(this.declarationKey(shipmentId), new CustomsDeclaration({ id: declarationId, shipmentId, revision }), DECLARATION_POLICY)
-    this.store.updateByPrefix<GoodsItemPage>(this.goodsItemsPrefix(shipmentId), (page) => {
-      const patched = patchItems(page.items, updates)
-      return patched === page.items ? page : { ...page, items: patched }
-    })
+  /** An ACK proves the revision, not that the old pages or their cursors belong to it. */
+  applyGoodsItemsUpdate(shipmentId: string, expectedRevision: string, revision: string): void {
+    const current = this.declarations.get(shipmentId)
+    if (current && current.revision !== expectedRevision) return
+    if (!current) this.store.clear(this.declarationKey(shipmentId))
+    else {
+      const declaration = new CustomsDeclaration({ id: current.id, shipmentId, revision })
+      this.declarations.set(shipmentId, declaration)
+      this.store.set(this.declarationKey(shipmentId), declaration, DECLARATION_POLICY)
+    }
+    this.store.clear(this.goodsItemsPrefix(shipmentId))
     this.store.clear(this.catalogPrefix(shipmentId))
     this.emit(shipmentId, ['DECLARATION_UPDATED', 'GOODS_ITEMS_UPDATED', 'CATALOG_INVALIDATED'])
   }
 
-  /** Caches the declaration an import returned; the goods list and catalogue must be read again. */
-  applyCatalogImport(shipmentId: string, declaration: CustomsDeclaration): void {
-    this.declarationIds.set(shipmentId, declaration.id)
+  /**
+   * Caches the declaration an import returned; the goods list and catalogue must be read again.
+   * An import that added nothing and left the revision where the caller sent it changed nothing on
+   * Platform: the cache is left alone and nobody is told, so a late answer like that cannot overwrite
+   * what a newer write cached.
+   */
+  applyCatalogImport(
+    shipmentId: string,
+    declaration: CustomsDeclaration,
+    { added, expectedRevision }: { added: number; expectedRevision: string },
+  ): void {
+    if (added === 0 && declaration.revision === expectedRevision) return
+    const current = this.declarations.get(shipmentId)
+    if (current && (current.revision !== expectedRevision || current.id !== declaration.id)) return
+    this.declarations.set(shipmentId, declaration)
     this.store.set(this.declarationKey(shipmentId), declaration, DECLARATION_POLICY)
     this.store.clear(this.goodsItemsPrefix(shipmentId))
     this.store.clear(this.catalogPrefix(shipmentId))
