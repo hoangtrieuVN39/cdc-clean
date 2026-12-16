@@ -12,27 +12,40 @@ const rethrowLater: ListenerErrorHandler = (error) => {
   }, 0)
 }
 
+/** One `subscribe` call; `active` ends with its unsubscribe, even while an event is being delivered. */
+interface Subscription<TEvent> {
+  readonly listener: EventListener<TEvent>
+  active: boolean
+}
+
 /** Delivers events to the listeners of one topic (for example one record's id). */
 export class EventEmitter<TEvent> {
-  private readonly listeners = new Map<string, Set<EventListener<TEvent>>>()
+  private readonly subscriptions = new Map<string, Set<Subscription<TEvent>>>()
 
   constructor(private readonly onListenerError: ListenerErrorHandler = rethrowLater) {}
 
   subscribe(topic: string, listener: EventListener<TEvent>): () => void {
-    const listeners = this.listeners.get(topic) ?? new Set<EventListener<TEvent>>()
-    this.listeners.set(topic, listeners)
-    listeners.add(listener)
+    const subscription: Subscription<TEvent> = { listener, active: true }
+    const subscriptions = this.subscriptions.get(topic) ?? new Set<Subscription<TEvent>>()
+    this.subscriptions.set(topic, subscriptions)
+    subscriptions.add(subscription)
     return () => {
-      listeners.delete(listener)
-      if (listeners.size === 0 && this.listeners.get(topic) === listeners) this.listeners.delete(topic)
+      subscription.active = false
+      subscriptions.delete(subscription)
+      if (subscriptions.size === 0 && this.subscriptions.get(topic) === subscriptions) this.subscriptions.delete(topic)
     }
   }
 
-  /** Calls every listener of `topic` subscribed when the call starts, even when an earlier one throws. */
+  /**
+   * Calls every listener of `topic` subscribed when the call starts and still subscribed when its turn
+   * comes, even when an earlier one throws. A listener that unsubscribes during delivery is skipped; a
+   * subscription made during delivery (also of the same function again) hears only later events.
+   */
   emit(topic: string, event: TEvent): void {
-    for (const listener of [...(this.listeners.get(topic) ?? [])]) {
+    for (const subscription of [...(this.subscriptions.get(topic) ?? [])]) {
+      if (!subscription.active) continue
       try {
-        listener(event)
+        subscription.listener(event)
       } catch (error) {
         this.onListenerError(error)
       }
