@@ -31,7 +31,7 @@ export function GoodsSection({
   const service = useService(CUSTOMS_DECLARATION_SERVICE)
   const goods = useGoodsItems(service, shipmentId)
 
-  const revision = goods.writeRevision
+  const revision = goods.revision
 
   const edit = useGoodsEdit(service, shipmentId, goods.declaration?.revision ?? null, goods.items, (effect) => {
     if (effect.toast) toast[effect.toast.tone](effect.toast.message)

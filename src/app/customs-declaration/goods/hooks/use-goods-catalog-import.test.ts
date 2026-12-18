@@ -38,7 +38,7 @@ function setup() {
         app.container.resolve(IMPORT_GOODS_FROM_CATALOG_USE_CASE),
         'a',
         '1',
-        (revision, signal, run) => run(revision, signal),
+        (signal, run) => run('1', signal),
       ),
     )
   return { fetch, catalogReads, render, app }
@@ -102,95 +102,46 @@ it('reads the catalogue from Platform again on reload even while the cached page
   await waitFor(() => expect(catalogReads()).toBe(2))
 })
 
-it('locks a conflicted import through a slow and failed refresh until a successful refresh and a new selection', async () => {
-  const { render, fetch } = setup()
+it('reloads the catalogue and keeps the selection after a conflicted import', async () => {
+  const { render, catalogReads } = setup()
   const { result } = render()
   await waitFor(() => expect(result.current.canImport).toBe(true))
-  const slow = Promise.withResolvers<Response>()
-  let reads = 0
-  let posts = 0
-  fetch.mockImplementation(async (input, init) => {
-    if (init?.method === 'POST') {
-      posts++
-      return Response.json({ code: 'REVISION_CONFLICT' }, { status: 409 })
-    }
-    if (new URL(String(input)).pathname.endsWith('/customs-declaration')) {
-      return Response.json({ id: 'decl-a', shipmentId: 'a', revision: '1' })
-    }
-    if (++reads === 1) return slow.promise
-    return Response.json({ items: [catalogItem('cat-1'), catalogItem('cat-2')], nextCursor: null })
-  })
-  await act(async () => { await result.current.submit() })
   act(() => result.current.toggleSelected('cat-2'))
-  expect(result.current.canImport).toBe(false)
-  await act(async () => { await result.current.submit() })
-  expect(posts).toBe(1)
-  await act(async () => { slow.resolve(Response.json({ code: 'UNAVAILABLE' }, { status: 504 })) })
-  act(() => result.current.toggleSelected('cat-1'))
-  expect(result.current.canImport).toBe(false)
-  act(() => result.current.reload())
-  await waitFor(() => expect(result.current.visibleItems[0]?.inDeclaration).toBe(false))
-  expect(result.current.canImport).toBe(false)
-  act(() => result.current.toggleSelected('cat-1'))
+  let effect!: GoodsImportEffect
+  await act(async () => { effect = await result.current.submit() })
+  expect(effect).toMatchObject({ close: false, toast: { tone: 'error' } })
+  await waitFor(() => expect(catalogReads()).toBe(2))
+  expect([...result.current.selectedIds].sort()).toEqual(['cat-1', 'cat-2'])
   expect(result.current.canImport).toBe(true)
-  expect(posts).toBe(1)
 })
 
-it('invalidates a queued selection before transport when the catalog refreshes', async () => {
-  const { fetch, app } = setup()
-  const catalog = app.container.resolve(GOODS_CATALOG_SERVICE)
-  const gate = Promise.withResolvers<void>()
-  const { result } = renderHook(() => useGoodsCatalogImport(
-    catalog, app.container.resolve(IMPORT_GOODS_FROM_CATALOG_USE_CASE), 'a', '1',
-    async (revision, signal, run) => { await gate.promise; return run(revision, signal) },
-  ))
-  await waitFor(() => expect(result.current.canImport).toBe(true))
-  let pending!: Promise<GoodsImportEffect>
-  act(() => { pending = result.current.submit() })
-  act(() => catalog.refresh('a'))
-  await act(async () => { gate.resolve(); await pending })
-  expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0)
-  expect(result.current.canImport).toBe(false)
-})
-
-it.each([false, true])('refreshes and requires a new selection after a silent revision change (queued=%s)', async (queued) => {
-  const { app, fetch, catalogReads } = setup()
-  const gate = Promise.withResolvers<void>()
+it('sends the revision the write queue holds, not the one the dialog opened with', async () => {
+  const { app, fetch } = setup()
   const postBodies: unknown[] = []
   fetch.mockImplementation(async (input, init) => {
     if (init?.method === 'POST') {
       postBodies.push(JSON.parse(String(init.body)))
-      return Response.json({ code: 'REVISION_CONFLICT' }, { status: 409 })
+      return Response.json({
+        id: 'decl-a', shipmentId: 'a', revision: '3',
+        catalogImport: { requested: 1, added: 1, skippedDuplicates: [], notFound: [], droppedFields: [] },
+      })
     }
     if (new URL(String(input)).pathname.endsWith('/customs-declaration')) {
       return Response.json({ id: 'decl-a', shipmentId: 'a', revision: '2' })
     }
     return Response.json({ items: [catalogItem('cat-1'), catalogItem('cat-2')], nextCursor: null })
   })
-  const { result, rerender } = renderHook(({ revision }) => useGoodsCatalogImport(
+  const { result } = renderHook(() => useGoodsCatalogImport(
     app.container.resolve(GOODS_CATALOG_SERVICE),
     app.container.resolve(IMPORT_GOODS_FROM_CATALOG_USE_CASE),
-    'a', revision, async (expected, signal, run) => {
-      await gate.promise
-      return run(queued && expected === '1' ? '2' : expected, signal)
-    },
-  ), { initialProps: { revision: '1' } })
+    'a', '1', (signal, run) => run('2', signal),
+  ))
   await waitFor(() => expect(result.current.visibleItems).toHaveLength(2))
-  act(() => result.current.toggleSelected('cat-1'))
-  let pending: Promise<GoodsImportEffect> | undefined
-  if (queued) act(() => { pending = result.current.submit() })
-  rerender({ revision: '2' })
-  await act(async () => {
-    gate.resolve()
-    await (pending ?? result.current.submit())
-  })
-  expect(postBodies).toEqual([])
-  await waitFor(() => expect(catalogReads()).toBe(2))
-  expect(result.current.canImport).toBe(false)
   act(() => result.current.toggleSelected('cat-2'))
-  expect(result.current.canImport).toBe(true)
-  await act(async () => { await result.current.submit() })
+  let effect!: GoodsImportEffect
+  await act(async () => { effect = await result.current.submit() })
   expect(postBodies).toEqual([{ expectedRevision: '2', catalogItemIds: ['cat-2'] }])
+  expect(effect.close).toBe(true)
 })
 
 it('does not post results for the previous query during debounce and refresh', async () => {

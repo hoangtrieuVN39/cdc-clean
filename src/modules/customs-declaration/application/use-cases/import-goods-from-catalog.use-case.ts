@@ -3,7 +3,7 @@ import {
   CustomsDeclarationRevisionConflictError,
   CustomsDeclarationValidationError,
 } from '../../domain'
-import type { GoodsImportInput, GoodsImportResponse } from '../dto/goods-catalog.dto'
+import type { GoodsImportRequest, GoodsImportResponse } from '../dto/goods-catalog.dto'
 import type {
   CustomsDeclarationTelemetryErrorCode,
   CustomsDeclarationTelemetryPort,
@@ -30,16 +30,16 @@ export class ImportGoodsFromCatalogUseCase {
     private readonly telemetry: CustomsDeclarationTelemetryPort,
   ) { }
 
-  async execute(shipmentId: string, input: GoodsImportInput, signal?: AbortSignal): Promise<GoodsImportResponse> {
+  async execute(shipmentId: string, request: GoodsImportRequest, signal?: AbortSignal): Promise<GoodsImportResponse> {
     // validate expectedRevision
-    const expectedRevision = input.expectedRevision.trim()
+    const expectedRevision = request.expectedRevision.trim()
     if (!expectedRevision) {
       throw new CustomsDeclarationValidationError('Declaration revision is required before importing goods')
     }
     signal?.throwIfAborted()
 
     // dedup catalog item
-    const catalogItemIds = [...new Set(input.catalogItemIds)]
+    const catalogItemIds = [...new Set(request.catalogItemIds)]
 
     // define telemetry
     const operation = this.telemetry.startGoodsCatalogImport({ requestedCount: catalogItemIds.length })
@@ -51,7 +51,7 @@ export class ImportGoodsFromCatalogUseCase {
         {
           expectedRevision,
           catalogItemIds,
-          position: input.position,
+          position: request.position,
         },
         signal,
       )

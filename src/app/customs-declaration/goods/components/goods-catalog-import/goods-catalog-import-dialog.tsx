@@ -38,6 +38,7 @@ export function GoodsCatalogImportDialog({
     onDepartureRisk(blocksDeparture)
     return () => onDepartureRisk(false)
   }, [blocksDeparture, onDepartureRisk])
+  
   const value = useMemo(() => catalog, [
     catalog.loading, catalog.loadError, catalog.loadingMore, catalog.loadMoreError,
     catalog.hasMore, catalog.loadMore, catalog.reload, catalog.search, catalog.setSearch,

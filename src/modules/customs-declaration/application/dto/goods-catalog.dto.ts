@@ -12,12 +12,6 @@ export interface GoodsCatalogPage {
   nextCursor: string | null
 }
 
-export interface GoodsImportInput {
-  expectedRevision: string
-  catalogItemIds: string[]
-  position?: number
-}
-
 export interface GoodsImportRequest {
   expectedRevision: string
   catalogItemIds: string[]

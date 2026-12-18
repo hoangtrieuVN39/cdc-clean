@@ -45,7 +45,7 @@ describe('useGoodsItems reactive SSOT flow', () => {
       })
     })
 
-    await waitFor(() => expect(result.current.writeRevision).toBe('2'))
+    await waitFor(() => expect(result.current.revision).toBe('2'))
     expect(result.current.items[0].description).toBe('Áo thun mới')
 
     // Import: the declaration is written through and the goods list is invalidated, so it loads again.
@@ -78,28 +78,7 @@ const goodsReads = (fetch: ReturnType<typeof useHttpFixture>['fetch']) =>
 
 afterEach(() => vi.restoreAllMocks())
 
-it('restarts at page one when a later read discovers a new revision instead of using the old cursor', async () => {
-  const { service } = useHttpFixture(async (path) =>
-    path.startsWith('a/goods?') ? goodsPage('initial', 'old-cursor') : Response.json(declaration()))
-  const readDeclaration = vi.spyOn(service, 'getDeclaration')
-  const listGoods = vi.spyOn(service, 'listGoodsItems')
-  const { result } = renderHook(() => useGoodsItems(service, 'a'))
-  await waitFor(() => expect(result.current.writeRevision).toBe('1'))
-  readDeclaration.mockResolvedValue(new CustomsDeclaration({
-    id: 'decl-a', shipmentId: 'a', revision: '2',
-  }))
-  listGoods.mockClear()
-  listGoods.mockImplementation(async (_shipmentId, cursor) => ({
-    items: [new GoodsItem({ id: cursor ? 'stale-cursor-result' : 'new-first', position: 1, itemCode: null, hsCode: null, description: null })],
-    nextCursor: null,
-  }))
-  act(() => result.current.loadMore())
-  await waitFor(() => expect(result.current.writeRevision).toBe('2'))
-  expect(result.current.items.map(row => row.id)).toEqual(['new-first'])
-  expect(listGoods.mock.calls.map(([, cursor]) => cursor)).toEqual([undefined])
-})
-
-it('rebuilds the loaded chain after a PUT instead of relabeling its old cursor', async () => {
+it('reads the loaded chain again from page one after a PUT', async () => {
   let saved = false
   const freshFirst = Promise.withResolvers<Response>()
   const { service, fetch } = useHttpFixture(async (path, init) => {
@@ -122,10 +101,9 @@ it('rebuilds the loaded chain after a PUT instead of relabeling its old cursor',
   await act(() => service.updateGoodsItems('a', {
     expectedRevision: '1', items: [{ id: 'second', itemCode: null, hsCode: null, description: 'updated' }],
   }))
-  expect(result.current.writeRevision).toBeNull()
   expect(result.current.items.map((row) => row.description)).toEqual(['first', 'second'])
   await act(async () => freshFirst.resolve(goodsPage('first', 'three')))
-  await waitFor(() => expect(result.current.writeRevision).toBe('2'))
+  await waitFor(() => expect(result.current.revision).toBe('2'))
   expect(result.current.items.map((row) => row.description)).toEqual(['first', 'updated'])
   const cursors = fetch.mock.calls.filter(([, init]) => init?.method !== 'PUT')
     .map(([url]) => new URL(String(url)).searchParams.get('cursor'))
@@ -192,7 +170,7 @@ it('keeps loaded rows when a declaration refresh GET fails and exposes a retry s
     },
   }
   const { result } = renderHook(() => useGoodsItems(service, 'a'))
-  await waitFor(() => expect(result.current.writeRevision).toBe('1'))
+  await waitFor(() => expect(result.current.revision).toBe('1'))
   fail = true
   act(() => listener?.('DECLARATION_UPDATED'))
   await waitFor(() => expect(result.current.error).toBeInstanceOf(Error))

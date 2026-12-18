@@ -38,7 +38,6 @@ export type {
   GoodsCatalogPage,
   GoodsCatalogPageRequest,
   GoodsCatalogSkippedDuplicate,
-  GoodsImportInput,
   GoodsImportResponse,
   UpdateGoodsItemInput,
   UpdateGoodsItemsRequest,

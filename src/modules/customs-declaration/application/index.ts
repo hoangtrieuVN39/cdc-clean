@@ -14,7 +14,6 @@ export type {
   GoodsCatalogPage,
   GoodsCatalogPageRequest,
   GoodsCatalogSkippedDuplicate,
-  GoodsImportInput,
   GoodsImportRequest,
   GoodsImportResponse,
 } from './dto/goods-catalog.dto'
