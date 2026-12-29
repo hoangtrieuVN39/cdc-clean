@@ -1,6 +1,7 @@
-export type EventListener<TEvent> = (event: TEvent) => void
+/** Receives one event published for a topic. */
+type EventListener<TEvent> = (event: TEvent) => void
 
-export type ListenerErrorHandler = (error: unknown) => void
+type ListenerErrorHandler = (error: unknown) => void
 
 /**
  * Rethrows a listener's error outside the emitting call stack: it still reaches the global error
@@ -18,32 +19,33 @@ interface Subscription<TEvent> {
   active: boolean
 }
 
-/** Delivers events to the listeners of one topic (for example one record's id). */
+/** Delivers typed events to listeners grouped by topic. */
 export class EventEmitter<TEvent> {
-  private readonly subscriptions = new Map<string, Set<Subscription<TEvent>>>()
+  private readonly subscriptionsByTopic = new Map<string, Set<Subscription<TEvent>>>()
 
   constructor(private readonly onListenerError: ListenerErrorHandler = rethrowLater) {}
 
+  /** Subscribes to a topic and returns an idempotent cleanup function. */
   subscribe(topic: string, listener: EventListener<TEvent>): () => void {
     const subscription: Subscription<TEvent> = { listener, active: true }
-    const subscriptions = this.subscriptions.get(topic) ?? new Set<Subscription<TEvent>>()
-    this.subscriptions.set(topic, subscriptions)
-    subscriptions.add(subscription)
+    const topicSubscriptions = this.subscriptionsByTopic.get(topic) ?? new Set<Subscription<TEvent>>()
+    this.subscriptionsByTopic.set(topic, topicSubscriptions)
+    topicSubscriptions.add(subscription)
     return () => {
       subscription.active = false
-      subscriptions.delete(subscription)
-      if (subscriptions.size === 0 && this.subscriptions.get(topic) === subscriptions) this.subscriptions.delete(topic)
+      topicSubscriptions.delete(subscription)
+      if (topicSubscriptions.size === 0 && this.subscriptionsByTopic.get(topic) === topicSubscriptions) {
+        this.subscriptionsByTopic.delete(topic)
+      }
     }
   }
 
-  /**
-   * Calls every listener of `topic` subscribed when the call starts and still subscribed when its turn
-   * comes, even when an earlier one throws. A listener that unsubscribes during delivery is skipped; a
-   * subscription made during delivery (also of the same function again) hears only later events.
-   */
+  /** Delivers an event to the listeners active when delivery begins. */
   emit(topic: string, event: TEvent): void {
-    for (const subscription of [...(this.subscriptions.get(topic) ?? [])]) {
-      if (!subscription.active) continue
+    for (const subscription of [...(this.subscriptionsByTopic.get(topic) ?? [])]) {
+      if (!subscription.active) {
+        continue
+      }
       try {
         subscription.listener(event)
       } catch (error) {

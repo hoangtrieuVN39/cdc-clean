@@ -9,19 +9,19 @@ export class CustomsDeclarationNotFoundError extends Error {
   }
 }
 
-/** Someone else changed the declaration after the `expectedRevision` that was sent: reload, then re-apply. */
-export class CustomsDeclarationRevisionConflictError extends Error {
-  constructor(options?: { cause?: unknown }) {
-    super('The declaration changed after the supplied revision', options)
-    this.name = 'CustomsDeclarationRevisionConflictError'
-  }
-}
-
 /** Importing would exceed the number of goods lines a declaration may hold (`GOODS_LIMIT_EXCEEDED`). */
 export class CustomsDeclarationGoodsLimitExceededError extends Error {
   constructor(options?: { cause?: unknown }) {
     super('The declaration cannot hold more goods lines', options)
     this.name = 'CustomsDeclarationGoodsLimitExceededError'
+  }
+}
+
+/** The declaration changed after it was read, so the write was refused: read it again first (`REVISION_CONFLICT`). */
+export class CustomsDeclarationRevisionConflictError extends Error {
+  constructor(options?: { cause?: unknown }) {
+    super('The declaration changed after it was read', options)
+    this.name = 'CustomsDeclarationRevisionConflictError'
   }
 }
 

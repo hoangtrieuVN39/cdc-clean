@@ -1,39 +1,52 @@
-import type { CustomsDeclaration } from '../../domain'
 import type {
   GoodsItemPage,
   UpdateGoodsItemsRequest,
-  UpdateGoodsItemsResponse,
-} from '../dto/customs-declaration.dto'
-import type { CustomsDeclarationEventListener } from '../ports/customs-declaration-events.port'
-import type { CustomsDeclarationRepository } from '../ports/customs-declaration.repository'
+} from '../dto/customs-declaration.dto';
+import type {CustomsDeclarationEventListener} from '../ports/customs-declaration-events.port';
+import type {CustomsDeclarationRepository} from '../ports/customs-declaration.repository';
 
-const PAGE_SIZE = 50
+const PAGE_SIZE = 50;
 
-/** The goods section's reads and saves. Screens subscribe to learn when to read again. */
+/** Reads and updates goods rows for one shipment. */
 export class CustomsDeclarationService {
   constructor(
-    private readonly repository: Pick<CustomsDeclarationRepository, 'getDeclaration' | 'listGoodsItems' | 'updateGoodsItems' | 'subscribe'>,
+    private readonly repository: Pick<
+      CustomsDeclarationRepository,
+      'listGoodsItems' | 'updateGoodsItems' | 'refreshGoodsItems' | 'subscribe'
+    >,
   ) {}
 
-  getDeclaration(shipmentId: string, signal?: AbortSignal): Promise<CustomsDeclaration> {
-    return this.repository.getDeclaration(shipmentId, signal)
+  /** Loads one page of goods rows using the service page size. */
+  listGoodsItems(
+    shipmentId: string,
+    cursor: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<GoodsItemPage> {
+    return this.repository.listGoodsItems(
+      shipmentId,
+      {cursor, limit: PAGE_SIZE},
+      signal,
+    );
   }
 
-  /** One page of goods rows; start without a cursor and pass each page's `nextCursor` for the next. */
-  listGoodsItems(shipmentId: string, cursor: string | undefined, signal?: AbortSignal): Promise<GoodsItemPage> {
-    return this.repository.listGoodsItems(shipmentId, { cursor, limit: PAGE_SIZE }, signal)
-  }
-
-  /** On success the declaration and rows are already cached with the change, and subscribers are told. */
+  /** Persists edited goods rows and updates the feature cache on success. */
   updateGoodsItems(
     shipmentId: string,
     request: UpdateGoodsItemsRequest,
-    signal?: AbortSignal,
-  ): Promise<UpdateGoodsItemsResponse> {
-    return this.repository.updateGoodsItems(shipmentId, request, signal)
+  ): Promise<void> {
+    return this.repository.updateGoodsItems(shipmentId, request);
   }
 
-  subscribe(shipmentId: string, listener: CustomsDeclarationEventListener): () => void {
-    return this.repository.subscribe(shipmentId, listener)
+  /** Invalidates cached goods pages for a shipment. */
+  refreshGoodsItems(shipmentId: string): void {
+    this.repository.refreshGoodsItems(shipmentId);
+  }
+
+  /** Subscribes to cache changes for one shipment. */
+  subscribe(
+    shipmentId: string,
+    listener: CustomsDeclarationEventListener,
+  ): () => void {
+    return this.repository.subscribe(shipmentId, listener);
   }
 }

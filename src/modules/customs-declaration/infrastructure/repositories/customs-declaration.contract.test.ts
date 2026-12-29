@@ -1,102 +1,184 @@
-import { describe, expect, it } from 'vitest'
+import {describe, expect, it} from 'vitest';
 
-import { createPlatformApiClient } from '@/lib/infrastructure/platform-api'
-import { ReadCache } from '@/lib/infrastructure/read-cache'
-import type { CustomsDeclarationEvent, CustomsDeclarationRepository, GoodsCatalogRepository, GoodsItemPage } from '../../application'
-import { CustomsDeclaration, CustomsDeclarationRevisionConflictError } from '../../domain'
-import { CustomsDeclarationCache } from '../cache/customs-declaration.cache'
-import { HttpCustomsDeclarationRepository } from './http-customs-declaration.repository'
-import { MockCustomsDeclarationRepository } from './mock-customs-declaration.repository'
+import {createPlatformApiClient} from '@/lib/infrastructure/platform-api';
+import type {
+  CustomsDeclarationEvent,
+  CustomsDeclarationRepository,
+  GoodsCatalogRepository,
+} from '../../application';
+import {HttpCustomsDeclarationRepository} from './http-customs-declaration.repository';
+import {MockCustomsDeclarationRepository} from './mock-customs-declaration.repository';
 
-type CustomsDeclarationAdapter = CustomsDeclarationRepository & GoodsCatalogRepository
+type CustomsDeclarationAdapter = CustomsDeclarationRepository &
+  GoodsCatalogRepository;
 
 const CATALOG_FIXTURE = [
-  { id: 'cat-1', name: 'Áo thun cotton', itemCode: 'AT-001', hsCode: '61091000' },
-  { id: 'cat-2', name: 'Quần jean nam', itemCode: 'QJ-002', hsCode: '62034200' },
-  { id: 'cat-3', name: 'Giày thể thao', itemCode: 'GT-003', hsCode: '64041100' },
-] as const
+  {id: 'cat-1', name: 'Áo thun cotton', itemCode: 'AT-001', hsCode: '61091000'},
+  {id: 'cat-2', name: 'Quần jean nam', itemCode: 'QJ-002', hsCode: '62034200'},
+  {id: 'cat-3', name: 'Giày thể thao', itemCode: 'GT-003', hsCode: '64041100'},
+] as const;
 
-function createHttpFixture(cache: CustomsDeclarationCache): CustomsDeclarationAdapter {
+function createHttpFixture(): CustomsDeclarationAdapter {
   const shipments = new Map(
-    ['a', 'b'].map((id) => [
+    ['a', 'b'].map(id => [
       id,
       {
-        id: `decl-${id}`,
-        shipmentId: id,
         revision: 1,
         goods: [
-          { id: 'goods-1', position: 1, data: { itemCode: 'AT-001' as string | null, hsCode: '61091000' as string | null, description: 'Áo thun cotton' as string | null } },
-          { id: 'goods-2', position: 2, data: { itemCode: null as string | null, hsCode: '85171200' as string | null, description: 'Điện thoại di động' as string | null } },
+          {
+            id: 'goods-1',
+            position: 1,
+            data: {
+              itemCode: 'AT-001' as string | null,
+              hsCode: '61091000' as string | null,
+              description: 'Áo thun cotton' as string | null,
+            },
+          },
+          {
+            id: 'goods-2',
+            position: 2,
+            data: {
+              itemCode: null as string | null,
+              hsCode: '85171200' as string | null,
+              description: 'Điện thoại di động' as string | null,
+            },
+          },
         ],
       },
     ]),
-  )
+  );
+
   const client = createPlatformApiClient({
     basePath: 'https://platform.test',
     fetchImpl: async (input, init) => {
-      const { pathname, searchParams } = new URL(input)
-      const shipment = shipments.get(pathname.split('/')[4])!
+      const {pathname, searchParams} = new URL(input);
+      const shipment = shipments.get(pathname.split('/')[4])!;
+
+      if (init?.body) {
+        const {expectedRevision} = JSON.parse(String(init.body));
+        if (expectedRevision !== String(shipment.revision)) {
+          return Response.json({code: 'REVISION_CONFLICT'}, {status: 409});
+        }
+
+        shipment.revision += 1;
+      }
+
+      if (pathname.endsWith('/customs-declaration')) {
+        return Response.json({revision: String(shipment.revision)});
+      }
 
       if (init?.method === 'PUT' && pathname.endsWith('/goods')) {
         const body = JSON.parse(String(init.body)) as {
-          expectedRevision: string
-          items: Array<{ id: string; itemCode: string | null; hsCode: string | null; description: string | null }>
-        }
-        if (body.expectedRevision !== String(shipment.revision)) {
-          return Response.json({ code: 'REVISION_CONFLICT', message: 'Stale revision' }, { status: 409 })
-        }
-        const updates = new Map(body.items.map((item) => [item.id, item]))
+          items: Array<{
+            id: string;
+            itemCode: string | null;
+            hsCode: string | null;
+            description: string | null;
+          }>;
+        };
+
+        const updates = new Map(body.items.map(item => [item.id, item]));
+
         for (const row of shipment.goods) {
-          const update = updates.get(row.id)
+          const update = updates.get(row.id);
           if (update) {
-            row.data = { itemCode: update.itemCode, hsCode: update.hsCode, description: update.description }
+            row.data = {
+              itemCode: update.itemCode,
+              hsCode: update.hsCode,
+              description: update.description,
+            };
           }
         }
-        shipment.revision += 1
-        return Response.json({ revision: String(shipment.revision) })
+
+        return Response.json({revision: String(shipment.revision)});
       }
 
       if (init?.method === 'POST' && pathname.endsWith('/goods/from-catalog')) {
-        const body = JSON.parse(String(init.body)) as { expectedRevision: string; catalogItemIds: string[] }
-        if (body.expectedRevision !== String(shipment.revision)) {
-          return Response.json({ code: 'REVISION_CONFLICT', message: 'Stale revision' }, { status: 409 })
-        }
-        const notFound: string[] = []
-        const skippedDuplicates: Array<{ catalogItemId: string; name: string; matchedGoodsItemIds: string[] }> = []
-        let added = 0
+        const body = JSON.parse(String(init.body)) as {
+          catalogItemIds: string[];
+          position?: number;
+        };
+
+        const notFound: string[] = [];
+
+        const skippedDuplicates: Array<{
+          catalogItemId: string;
+          name: string;
+          matchedGoodsItemIds: string[];
+        }> = [];
+
+        const addedRows: typeof shipment.goods = [];
+        let added = 0;
+
         for (const id of body.catalogItemIds) {
-          const seed = CATALOG_FIXTURE.find((item) => item.id === id)
+          const seed = CATALOG_FIXTURE.find(item => item.id === id);
           if (!seed) {
-            notFound.push(id)
-            continue
+            notFound.push(id);
+            continue;
           }
-          const matched = shipment.goods.filter((row) => row.data.itemCode === seed.itemCode)
+
+          const matched = [...shipment.goods, ...addedRows].filter(
+            row => row.data.itemCode === seed.itemCode,
+          );
+
           if (matched.length > 0) {
-            skippedDuplicates.push({ catalogItemId: id, name: seed.name, matchedGoodsItemIds: matched.map((row) => row.id) })
-            continue
+            skippedDuplicates.push({
+              catalogItemId: id,
+              name: seed.name,
+              matchedGoodsItemIds: matched.map(row => row.id),
+            });
+
+            continue;
           }
-          shipment.goods.push({
+
+          addedRows.push({
             id: `goods-${seed.id}`,
-            position: shipment.goods.length + 1,
-            data: { itemCode: seed.itemCode, hsCode: seed.hsCode, description: seed.name },
-          })
-          added += 1
+            position: addedRows.length + 1,
+            data: {
+              itemCode: seed.itemCode,
+              hsCode: seed.hsCode,
+              description: seed.name,
+            },
+          });
+
+          added += 1;
         }
-        if (added > 0) shipment.revision += 1
+
+        const requestedPosition = body.position ?? shipment.goods.length + 1;
+
+        const insertionIndex = Math.min(
+          Math.max(requestedPosition - 1, 0),
+          shipment.goods.length,
+        );
+
+        shipment.goods.splice(insertionIndex, 0, ...addedRows);
+
+        shipment.goods.forEach((row, index) => {
+          row.position = index + 1;
+        });
+
         return Response.json({
-          id: shipment.id,
-          shipmentId: shipment.shipmentId,
           revision: String(shipment.revision),
-          catalogImport: { requested: body.catalogItemIds.length, added, skippedDuplicates, notFound, droppedFields: [] },
-        })
+          catalogImport: {
+            requested: body.catalogItemIds.length,
+            added,
+            skippedDuplicates,
+            notFound,
+            droppedFields: [],
+          },
+        });
       }
 
       if (pathname.endsWith('/goods-catalog')) {
-        const needle = (searchParams.get('q') ?? '').trim().toLowerCase()
-        const itemCodes = new Set(shipment.goods.map((row) => row.data.itemCode))
+        const needle = (searchParams.get('q') ?? '').trim().toLowerCase();
+        const itemCodes = new Set(shipment.goods.map(row => row.data.itemCode));
+
         const filtered = CATALOG_FIXTURE.filter(
-          (seed) => !needle || seed.name.toLowerCase().includes(needle) || seed.itemCode.toLowerCase().includes(needle),
-        ).map((seed) => ({
+          seed =>
+            !needle ||
+            seed.name.toLowerCase().includes(needle) ||
+            seed.itemCode.toLowerCase().includes(needle),
+        ).map(seed => ({
           ...seed,
           originCountryCode: 'VN',
           unit1Code: 'PCE',
@@ -104,182 +186,206 @@ function createHttpFixture(cache: CustomsDeclarationCache): CustomsDeclarationAd
           importTariffCode: null,
           vatTariffCode: null,
           inDeclaration: itemCodes.has(seed.itemCode),
-        }))
-        const start = Number(searchParams.get('cursor') ?? 0)
-        const end = start + Number(searchParams.get('limit') ?? 50)
-        return Response.json({ items: filtered.slice(start, end), nextCursor: end < filtered.length ? String(end) : null })
+        }));
+
+        const start = Number(searchParams.get('cursor') ?? 0);
+        const end = start + Number(searchParams.get('limit') ?? 50);
+
+        return Response.json({
+          items: filtered.slice(start, end),
+          nextCursor: end < filtered.length ? String(end) : null,
+        });
       }
 
-      if (pathname.endsWith('/goods')) {
-        const start = Number(searchParams.get('cursor') ?? 0)
-        const end = start + Number(searchParams.get('limit') ?? 50)
-        return Response.json({ items: shipment.goods.slice(start, end), nextCursor: end < shipment.goods.length ? String(end) : null })
-      }
+      const start = Number(searchParams.get('cursor') ?? 0);
+      const end = start + Number(searchParams.get('limit') ?? 50);
 
-      return Response.json({ id: shipment.id, shipmentId: shipment.shipmentId, revision: String(shipment.revision) })
+      return Response.json({
+        items: shipment.goods.slice(start, end),
+        nextCursor: end < shipment.goods.length ? String(end) : null,
+      });
     },
-  })
-  return new HttpCustomsDeclarationRepository(client, cache)
+  });
+
+  return new HttpCustomsDeclarationRepository(client);
 }
 
-const adapters: { name: string; create: (cache: CustomsDeclarationCache) => CustomsDeclarationAdapter }[] = [
-  { name: 'HTTP', create: createHttpFixture },
-  { name: 'in-memory', create: (cache) => new MockCustomsDeclarationRepository(cache) },
-]
+const adapters: {name: string; create: () => CustomsDeclarationAdapter}[] = [
+  {name: 'HTTP', create: createHttpFixture},
+  {name: 'in-memory', create: () => new MockCustomsDeclarationRepository()},
+];
 
-describe.each(adapters)('$name customs declaration contract', ({ create }) => {
-  function setup() {
-    const clock = { now: () => 0 }
-    const store = new ReadCache(clock)
-    const cache = new CustomsDeclarationCache(clock, store)
-    const repository = create(cache)
-    const events: CustomsDeclarationEvent[] = []
-    repository.subscribe('a', (event) => events.push(event))
-    const loadShipment = async (shipmentId: string) => {
-      await repository.getDeclaration(shipmentId)
-      await repository.listGoodsItems(shipmentId, { limit: 50 })
-    }
-    const cachedDeclaration = (shipmentId: string) => store.get<CustomsDeclaration>(cache.declarationKey(shipmentId))
-    const cachedGoods = (shipmentId: string) => store.get<GoodsItemPage>(cache.goodsItemsKey(shipmentId, { limit: 50 }))?.items
-    return { cache, store, repository, events, loadShipment, cachedDeclaration, cachedGoods }
-  }
-
+describe.each(adapters)('$name customs declaration contract', ({create}) => {
   it('continues after the returned cursor without repeating the first page', async () => {
-    const { repository } = setup()
-    const first = await repository.listGoodsItems('a', { limit: 1 })
-    expect(first.items.map((item) => item.id)).toEqual(['goods-1'])
-    expect(first.nextCursor).not.toBeNull()
-    const second = await repository.listGoodsItems('a', { cursor: first.nextCursor!, limit: 1 })
-    expect(second.items.map((item) => item.id)).toEqual(['goods-2'])
-    expect(second.nextCursor).toBeNull()
-  })
+    const repository = create();
+    const first = await repository.listGoodsItems('a', {limit: 1});
 
-  it('does not change the goods or revision of shipment B when saving A', async () => {
-    const { repository } = setup()
+    expect(first.items.map(item => item.id)).toEqual(['goods-1']);
+    expect(first.nextCursor).not.toBeNull();
+
+    const second = await repository.listGoodsItems('a', {
+      cursor: first.nextCursor!,
+      limit: 1,
+    });
+
+    expect(second.items.map(item => item.id)).toEqual(['goods-2']);
+    expect(second.nextCursor).toBeNull();
+  });
+
+  it('does not change shipment B when saving A', async () => {
+    const repository = create();
+
+    await repository.listGoodsItems('a');
+
     await repository.updateGoodsItems('a', {
-      expectedRevision: '1', items: [{ id: 'goods-1', itemCode: 'AT-001', hsCode: '61091000', description: 'Edited in A' }],
-    })
-    expect((await repository.getDeclaration('a')).revision).toBe('2')
-    expect((await repository.getDeclaration('b')).revision).toBe('1')
-    expect((await repository.listGoodsItems('b')).items[0].description).toBe('Áo thun cotton')
-  })
+      items: [
+        {
+          id: 'goods-1',
+          itemCode: 'AT-001',
+          hsCode: '61091000',
+          description: 'Edited in A',
+        },
+      ],
+    });
 
-  it('writes the acknowledged revision and rebuilds the goods list from the repository', async () => {
-    const { repository, events, loadShipment, cachedDeclaration, cachedGoods } = setup()
-    await loadShipment('a')
+    expect((await repository.listGoodsItems('a')).items[0].description).toBe(
+      'Edited in A',
+    );
 
-    const response = await repository.updateGoodsItems('a', {
-      expectedRevision: '1',
-      items: [{ id: 'goods-1', itemCode: 'AT-001', hsCode: '61091000', description: 'Áo mới' }],
-    })
+    expect((await repository.listGoodsItems('b')).items[0].description).toBe(
+      'Áo thun cotton',
+    );
+  });
 
-    expect(response.revision).toBe('2')
-    expect(cachedDeclaration('a')?.revision).toBe('2')
-    expect(cachedGoods('a')).toBeUndefined()
-    expect((await repository.listGoodsItems('a', { limit: 50 })).items[0].description).toBe('Áo mới')
-    expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_UPDATED', 'CATALOG_INVALIDATED'])
-  })
+  it('updates cached pages and notifies only the shipment whose goods changed', async () => {
+    const repository = create();
+    const options = {limit: 1};
+    const original = await repository.listGoodsItems('a', options);
 
-  it('rejects updateGoodsItems on revision conflict and invalidates the shipment', async () => {
-    const { repository, events, loadShipment, cachedDeclaration, cachedGoods } = setup()
-    await loadShipment('a')
+    expect(await repository.listGoodsItems('a', options)).toBe(original);
 
-    await expect(
-      repository.updateGoodsItems('a', {
-        expectedRevision: 'stale',
-        items: [{ id: 'goods-1', itemCode: 'AT-001', hsCode: '61091000', description: 'Nope' }],
-      }),
-    ).rejects.toBeInstanceOf(CustomsDeclarationRevisionConflictError)
+    const otherShipment = await repository.listGoodsItems('b', options);
+    const catalogQuery = {q: 'AT-001'};
 
-    expect(cachedDeclaration('a')).toBeUndefined()
-    expect(cachedGoods('a')).toBeUndefined()
-    expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_INVALIDATED', 'CATALOG_INVALIDATED'])
-  })
+    expect(
+      (await repository.listGoodsCatalog('a', catalogQuery)).items[0]
+        .inDeclaration,
+    ).toBe(true);
+
+    const events: CustomsDeclarationEvent[] = [];
+    const unsubscribe = repository.subscribe('a', event => events.push(event));
+
+    const items = [
+      {
+        id: 'goods-1',
+        itemCode: null,
+        hsCode: '61091000',
+        description: 'Edited',
+      },
+    ];
+
+    await repository.updateGoodsItems('a', {items});
+
+    expect(
+      (await repository.listGoodsItems('a', options)).items[0].description,
+    ).toBe('Edited');
+
+    expect(
+      (await repository.listGoodsCatalog('a', catalogQuery)).items[0]
+        .inDeclaration,
+    ).toBe(false);
+
+    expect(await repository.listGoodsItems('b', options)).toBe(otherShipment);
+
+    expect(events).toEqual([
+      {type: 'GOODS_ITEMS_UPDATED', items},
+      {type: 'CATALOG_INVALIDATED'},
+    ]);
+
+    unsubscribe();
+    repository.refreshGoodsItems('a');
+    expect(events).toHaveLength(2);
+  });
 
   it('lists goods catalog with search filter, cursor pagination, and inDeclaration markers', async () => {
-    const { repository } = setup()
-    const page1 = await repository.listGoodsCatalog('a', { limit: 1 })
-    expect(page1.items.map((item) => item.id)).toEqual(['cat-1'])
-    expect(page1.items[0].inDeclaration).toBe(true)
-    expect(page1.nextCursor).not.toBeNull()
+    const repository = create();
+    const page1 = await repository.listGoodsCatalog('a', {limit: 1});
 
-    const page2 = await repository.listGoodsCatalog('a', { cursor: page1.nextCursor!, limit: 1 })
-    expect(page2.items.map((item) => item.id)).toEqual(['cat-2'])
-    expect(page2.items[0].inDeclaration).toBe(false)
+    expect(page1.items.map(item => item.id)).toEqual(['cat-1']);
+    expect(page1.items[0].inDeclaration).toBe(true);
+    expect(page1.nextCursor).not.toBeNull();
 
-    const filtered = await repository.listGoodsCatalog('a', { q: 'QJ-002' })
-    expect(filtered.items.map((item) => item.id)).toEqual(['cat-2'])
-  })
+    const page2 = await repository.listGoodsCatalog('a', {
+      cursor: page1.nextCursor!,
+      limit: 1,
+    });
 
-  it('refreshGoodsCatalog forgets cached catalogue pages only and says so', async () => {
-    const { repository, store, cache, events, loadShipment, cachedDeclaration } = setup()
-    await loadShipment('a')
-    await repository.listGoodsCatalog('a', { limit: 50 })
-    events.length = 0
+    expect(page2.items.map(item => item.id)).toEqual(['cat-2']);
+    expect(page2.items[0].inDeclaration).toBe(false);
 
-    repository.refreshGoodsCatalog('a')
+    const filtered = await repository.listGoodsCatalog('a', {q: 'QJ-002'});
 
-    expect(store.get(cache.catalogKey('a', { limit: 50 }))).toBeUndefined()
-    expect(cachedDeclaration('a')).toBeDefined()
-    expect(events).toEqual(['CATALOG_INVALIDATED'])
-  })
+    expect(filtered.items.map(item => item.id)).toEqual(['cat-2']);
+  });
 
-  it('imports catalog items, reports duplicates and missing IDs, updates the declaration, and invalidates lists', async () => {
-    const { repository, store, cache, events, loadShipment, cachedDeclaration, cachedGoods } = setup()
-    await loadShipment('a')
-    const catalogBefore = await repository.listGoodsCatalog('a', { q: 'QJ-002', limit: 50 })
-    expect(catalogBefore.items[0].inDeclaration).toBe(false)
+  it('imports catalog items and reports duplicates and missing IDs', async () => {
+    const repository = create();
+    const goodsBefore = await repository.listGoodsItems('a', {limit: 50});
+
+    expect(goodsBefore.items).toHaveLength(2);
+
+    const catalogBefore = await repository.listGoodsCatalog('a', {
+      q: 'QJ-002',
+      limit: 50,
+    });
+
+    expect(catalogBefore.items[0].inDeclaration).toBe(false);
 
     const response = await repository.importGoodsFromCatalog('a', {
-      expectedRevision: '1',
       catalogItemIds: ['cat-2', 'cat-1', 'cat-missing'],
-    })
+    });
 
-    expect(response.customsDeclaration.revision).toBe('2')
-    expect(response.requested).toBe(3)
-    expect(response.added).toBe(1)
+    expect(response.requested).toBe(3);
+    expect(response.added).toBe(1);
+
     expect(response.skippedDuplicates).toEqual([
-      { catalogItemId: 'cat-1', name: 'Áo thun cotton', matchedGoodsItemIds: ['goods-1'] },
-    ])
-    expect(response.notFound).toEqual(['cat-missing'])
-    expect(cachedDeclaration('a')?.revision).toBe('2')
-    expect(cachedGoods('a')).toBeUndefined()
-    expect(store.get(cache.catalogKey('a', { q: 'QJ-002', limit: 50 }))).toBeUndefined()
-    expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_INVALIDATED', 'CATALOG_INVALIDATED'])
+      {
+        catalogItemId: 'cat-1',
+        name: 'Áo thun cotton',
+        matchedGoodsItemIds: ['goods-1'],
+      },
+    ]);
 
-    const reloadedGoods = await repository.listGoodsItems('a', { limit: 50 })
-    expect(reloadedGoods.items.map((item) => item.itemCode)).toContain('QJ-002')
-    const catalogAfter = await repository.listGoodsCatalog('a', { q: 'QJ-002', limit: 50 })
-    expect(catalogAfter.items[0].inDeclaration).toBe(true)
-  })
+    expect(response.notFound).toEqual(['cat-missing']);
 
-  it('importGoodsFromCatalog that adds nothing keeps the revision, the cache and the subscribers as they were', async () => {
-    const { repository, store, cache, events, loadShipment, cachedDeclaration, cachedGoods } = setup()
-    await loadShipment('a')
-    await repository.listGoodsCatalog('a', { q: 'AT-001', limit: 50 })
-    events.length = 0
+    const reloadedGoods = await repository.listGoodsItems('a', {limit: 50});
 
-    const response = await repository.importGoodsFromCatalog('a', { expectedRevision: '1', catalogItemIds: ['cat-1', 'cat-missing'] })
+    expect(reloadedGoods.items.map(item => item.itemCode)).toContain('QJ-002');
 
-    expect(response.added).toBe(0)
-    expect(response.customsDeclaration.revision).toBe('1')
-    expect(response.notFound).toEqual(['cat-missing'])
-    expect(cachedDeclaration('a')?.revision).toBe('1')
-    expect(cachedGoods('a')).toBeDefined()
-    expect(store.get(cache.catalogKey('a', { q: 'AT-001', limit: 50 }))).toBeDefined()
-    expect(events).toEqual([])
-  })
+    const catalogAfter = await repository.listGoodsCatalog('a', {
+      q: 'QJ-002',
+      limit: 50,
+    });
 
-  it('rejects importGoodsFromCatalog on revision conflict and invalidates the shipment', async () => {
-    const { repository, events, loadShipment, cachedDeclaration, cachedGoods } = setup()
-    await loadShipment('a')
+    expect(catalogAfter.items[0].inDeclaration).toBe(true);
+  });
 
-    await expect(
-      repository.importGoodsFromCatalog('a', { expectedRevision: 'stale', catalogItemIds: ['cat-2'] }),
-    ).rejects.toBeInstanceOf(CustomsDeclarationRevisionConflictError)
+  it('inserts imported goods at an explicit 1-based position', async () => {
+    const repository = create();
 
-    expect(cachedDeclaration('a')).toBeUndefined()
-    expect(cachedGoods('a')).toBeUndefined()
-    expect(events).toEqual(['DECLARATION_UPDATED', 'GOODS_ITEMS_INVALIDATED', 'CATALOG_INVALIDATED'])
-  })
-})
+    await repository.importGoodsFromCatalog('a', {
+      catalogItemIds: ['cat-2'],
+      position: 2,
+    });
+
+    const rows = (await repository.listGoodsItems('a', {limit: 50})).items;
+
+    expect(rows.map(item => item.id)).toEqual([
+      'goods-1',
+      'goods-cat-2',
+      'goods-2',
+    ]);
+
+    expect(rows.map(item => item.position)).toEqual([1, 2, 3]);
+  });
+});

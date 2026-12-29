@@ -13,7 +13,9 @@ export function normalizeGoodsItemEditValue(value: string): string | null {
 
 /** Blank is allowed (the row may be incomplete); anything else must be a numeric HS code. */
 export function isValidGoodsItemEditValue(field: GoodsItemEditField, value: string): boolean {
-  if (field !== 'hsCode') return true
+  if (field !== 'hsCode') {
+    return true
+  }
   const normalized = normalizeGoodsItemEditValue(value)
   return normalized === null || HS_CODE_PATTERN.test(normalized)
 }

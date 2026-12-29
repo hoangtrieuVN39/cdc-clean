@@ -1,4 +1,7 @@
-import type { PlatformApiClient, PlatformApiResult } from '@/lib/infrastructure/platform-api'
+import type {
+  PlatformApiClient,
+  PlatformApiResult,
+} from '@/lib/infrastructure/platform-api';
 
 import type {
   CustomsDeclarationEventListener,
@@ -11,201 +14,237 @@ import type {
   GoodsItemPage,
   GoodsItemPageRequest,
   UpdateGoodsItemsRequest,
-  UpdateGoodsItemsResponse,
-} from '../../application'
+} from '../../application';
 import {
-  type CustomsDeclaration,
-  CustomsDeclarationGoodsLimitExceededError,
-  CustomsDeclarationNotFoundError,
   CustomsDeclarationRevisionConflictError,
   CustomsDeclarationUnavailableError,
-  CustomsDeclarationValidationError,
-} from '../../domain'
-import type { CustomsDeclarationCache } from '../cache/customs-declaration.cache'
-import { toCustomsDeclarationError } from '../platform/customs-declaration-error.mapper'
-import { toCustomsDeclaration, toGoodsItemPage, toUpdateGoodsItemsResponse } from '../platform/customs-declaration.mapper'
-import { parseCustomsDeclaration, parseGoodsItemPage, parseUpdateGoodsItemsResponse } from '../platform/customs-declaration.parser'
-import { toGoodsCatalogPage, toGoodsImportResponse } from '../platform/goods-catalog.mapper'
-import { parseGoodsCatalogPage, parseGoodsImportResponse } from '../platform/goods-catalog.parser'
+} from '../../domain';
+import {toCustomsDeclarationError} from '../platform/customs-declaration-error.mapper';
+import {toGoodsItemPage} from '../platform/customs-declaration.mapper';
+import {
+  parseGoodsItemPage,
+  parseRevision,
+} from '../platform/customs-declaration.parser';
+import {
+  toGoodsCatalogPage,
+  toGoodsImportResponse,
+} from '../platform/goods-catalog.mapper';
+import {
+  parseGoodsCatalogPage,
+  parseGoodsImportResponse,
+} from '../platform/goods-catalog.parser';
+import {CustomsDeclarationCache} from '../cache/customs-declaration.cache';
 
 const declarationPath = (shipmentId: string): string =>
-  `/api/v1/shipments/${encodeURIComponent(shipmentId)}/customs-declaration`
+  `/api/v1/shipments/${encodeURIComponent(shipmentId)}/customs-declaration`;
 
-/**
- * Runs one Platform call and maps its parsed body to the domain. A transport or parse failure becomes
- * the matching domain error; a body the domain then rejects is reported as unreadable, not retryable,
- * instead of being mistaken for a network failure.
- */
-async function callPlatform<R, T>(
+async function callPlatform<TDto, TResult>(
   shipmentId: string,
-  request: () => Promise<PlatformApiResult<R>>,
-  map: (data: R) => T,
-): Promise<T> {
-  let result: PlatformApiResult<R>
+  request: () => Promise<PlatformApiResult<TDto>>,
+  map: (data: TDto) => TResult,
+): Promise<TResult> {
+  let apiResult: PlatformApiResult<TDto>;
+
   try {
-    result = await request()
+    apiResult = await request();
   } catch (error) {
-    throw toCustomsDeclarationError(error, shipmentId)
+    throw toCustomsDeclarationError(error, shipmentId);
   }
+
   try {
-    return map(result.data)
+    return map(apiResult.data);
   } catch (error) {
-    throw new CustomsDeclarationUnavailableError('Platform sent data the app cannot read', false, { cause: error })
+    throw new CustomsDeclarationUnavailableError(
+      'Platform sent data the app cannot read',
+      false,
+      {cause: error},
+    );
   }
 }
 
-/** Platform answered and refused the write, so nothing changed on its side. */
-function isRefusedWrite(error: unknown): boolean {
-  return (
-    error instanceof CustomsDeclarationValidationError ||
-    error instanceof CustomsDeclarationNotFoundError ||
-    error instanceof CustomsDeclarationGoodsLimitExceededError
-  )
-}
+/** REPOSITORY: Platform `shipment-customs` endpoints. */
+export class HttpCustomsDeclarationRepository
+  implements CustomsDeclarationRepository, GoodsCatalogRepository
+{
+  // Latest known revision per shipment; every write sends it.
+  // No entry means the rows on screen are outdated, so they must be read again before a save.
+  private readonly revisions = new Map<string, string>();
 
-/**
- * REPOSITORY: Platform `shipment-customs` endpoints.
- * - Reads go through `cache`: a fresh result answers at once, and callers of the same read share one call.
- * - Writes keep `cache` in step: a success writes the result through, and a failure that Platform did
- *   not clearly refuse invalidates the shipment, since the write may have been applied. Either way the
- *   cache tells subscribers what changed.
- */
-export class HttpCustomsDeclarationRepository implements CustomsDeclarationRepository, GoodsCatalogRepository {
   constructor(
     private readonly client: PlatformApiClient,
-    private readonly cache: CustomsDeclarationCache,
+    private readonly cache = new CustomsDeclarationCache(),
   ) {}
 
-  // --- Reads (answered from the cache while fresh) ---
-
-  getDeclaration(shipmentId: string, signal?: AbortSignal): Promise<CustomsDeclaration> {
-    return this.cache.readDeclaration(
-      shipmentId,
-      (loadSignal) => this.fetchDeclaration(shipmentId, loadSignal),
-      signal,
-    )
-  }
-
-  private fetchDeclaration(shipmentId: string, signal?: AbortSignal): Promise<CustomsDeclaration> {
-    return callPlatform(
-      shipmentId,
-      () => this.client.get(declarationPath(shipmentId), { signal, transform: parseCustomsDeclaration }),
-      toCustomsDeclaration,
-    )
-  }
-
-  /** One page of `GET .../goods`; pass the returned `nextCursor` back as `request.cursor` for the next one. */
-  listGoodsItems(shipmentId: string, request?: GoodsItemPageRequest, signal?: AbortSignal): Promise<GoodsItemPage> {
+  listGoodsItems(
+    shipmentId: string,
+    request?: GoodsItemPageRequest,
+    signal?: AbortSignal,
+  ): Promise<GoodsItemPage> {
     return this.cache.readGoodsItems(
       shipmentId,
       request,
-      (loadSignal) =>
-        callPlatform(
+      async loadSignal => {
+        // Revision first: a change between the two reads then causes a conflict, never a silent overwrite.
+        if (!request?.cursor) {
+          await this.readRevision(shipmentId, loadSignal);
+        }
+
+        return callPlatform(
           shipmentId,
           () =>
             this.client.get(`${declarationPath(shipmentId)}/goods`, {
-              query: { cursor: request?.cursor, limit: request?.limit },
+              query: {cursor: request?.cursor, limit: request?.limit},
               signal: loadSignal,
               transform: parseGoodsItemPage,
             }),
           toGoodsItemPage,
-        ),
+        );
+      },
       signal,
-    )
+    );
   }
 
-  listGoodsCatalog(shipmentId: string, request?: GoodsCatalogPageRequest, signal?: AbortSignal): Promise<GoodsCatalogPage> {
+  listGoodsCatalog(
+    shipmentId: string,
+    request?: GoodsCatalogPageRequest,
+    signal?: AbortSignal,
+  ): Promise<GoodsCatalogPage> {
     return this.cache.readCatalog(
       shipmentId,
       request,
-      (loadSignal) =>
+      loadSignal =>
         callPlatform(
           shipmentId,
           () =>
             this.client.get(`${declarationPath(shipmentId)}/goods-catalog`, {
-              query: { q: request?.q, cursor: request?.cursor, limit: request?.limit },
+              query: {
+                q: request?.q,
+                cursor: request?.cursor,
+                limit: request?.limit,
+              },
               signal: loadSignal,
               transform: parseGoodsCatalogPage,
             }),
           toGoodsCatalogPage,
         ),
       signal,
-    )
+    );
   }
 
-  refreshGoodsCatalog(shipmentId: string): void {
-    this.cache.invalidateCatalog(shipmentId)
-  }
+  async importGoodsFromCatalog(
+    shipmentId: string,
+    request: GoodsImportRequest,
+    signal?: AbortSignal,
+  ): Promise<GoodsImportResponse> {
+    try {
+      const expectedRevision =
+        this.revisions.get(shipmentId) ??
+        (await this.readRevision(shipmentId, signal));
 
-  subscribe(shipmentId: string, listener: CustomsDeclarationEventListener): () => void {
-    return this.cache.subscribe(shipmentId, listener)
-  }
-
-  // --- Writes ---
-
-  async importGoodsFromCatalog(shipmentId: string, request: GoodsImportRequest, signal?: AbortSignal): Promise<GoodsImportResponse> {
-    const response = await this.write(shipmentId, async () => {
-      // Catalog choices were made at a particular revision. Check it without the local read cache;
-      // the POST still needs the atomic guard because a remote edit can race this GET.
-      const current = await this.fetchDeclaration(shipmentId, signal)
-      if (current.revision !== request.expectedRevision) throw new CustomsDeclarationRevisionConflictError()
-      return callPlatform(
+      return await callPlatform(
         shipmentId,
-        () => this.client.post(`${declarationPath(shipmentId)}/goods/from-catalog`,
-          {
-            body: {
-              expectedRevision: request.expectedRevision,
-              catalogItemIds: request.catalogItemIds,
-              position: request.position,
+        () =>
+          this.client.post(
+            `${declarationPath(shipmentId)}/goods/from-catalog`,
+            {
+              body: {
+                expectedRevision,
+                catalogItemIds: request.catalogItemIds,
+                position: request.position,
+              },
+              signal,
+              transform: parseGoodsImportResponse,
             },
-            signal,
-            transform: parseGoodsImportResponse,
-          }),
-        toGoodsImportResponse,
-      )
-    })
-    this.cache.applyCatalogImport(shipmentId, response.customsDeclaration, {
-      added: response.added,
-      expectedRevision: request.expectedRevision,
-    })
-    return response
+          ),
+        dto => {
+          this.revisions.set(shipmentId, dto.revision);
+
+          return toGoodsImportResponse(dto);
+        },
+      );
+    } catch (error) {
+      if (error instanceof CustomsDeclarationRevisionConflictError) {
+        this.revisions.delete(shipmentId);
+      }
+
+      throw error;
+    } finally {
+      // Platform may have added rows even when its answer was lost, and a retry then reports `added: 0`.
+      this.cache.invalidateDeclaration(shipmentId);
+    }
   }
 
   async updateGoodsItems(
     shipmentId: string,
     request: UpdateGoodsItemsRequest,
-    signal?: AbortSignal,
-  ): Promise<UpdateGoodsItemsResponse> {
-    const response = await this.write(shipmentId, () =>
-      callPlatform(
+  ): Promise<void> {
+    try {
+      const expectedRevision = this.revisions.get(shipmentId);
+      if (expectedRevision === undefined) {
+        throw new CustomsDeclarationRevisionConflictError();
+      }
+
+      const {revision} = await callPlatform(
         shipmentId,
-        () => this.client.put(`${declarationPath(shipmentId)}/goods`,
-          {
-            body: {
-              expectedRevision: request.expectedRevision,
-              items: request.items,
-            },
-            signal,
-            transform: parseUpdateGoodsItemsResponse,
+        () =>
+          this.client.put(`${declarationPath(shipmentId)}/goods`, {
+            body: {expectedRevision, items: request.items},
+            // The user may close the tab at any moment during a save.
+            keepalive: true,
+            transform: parseRevision,
           }),
-        toUpdateGoodsItemsResponse,
-      ),
-    )
-    this.cache.applyGoodsItemsUpdate(shipmentId, request.expectedRevision, response.revision)
-    return response
+        dto => dto,
+      );
+
+      this.revisions.set(shipmentId, revision);
+    } catch (error) {
+      if (error instanceof CustomsDeclarationRevisionConflictError) {
+        this.revisions.delete(shipmentId);
+        this.cache.invalidateDeclaration(shipmentId);
+      }
+
+      throw error;
+    }
+
+    this.cache.updateGoodsItems(shipmentId, request.items);
   }
 
-  /**
-   * Sends a write. Unless Platform definitely refused it, the cached shipment can no longer be trusted:
-   * a revision conflict proves it stale, and a timeout, network failure, 5xx or abort may hide a write
-   * that was applied. Those failures invalidate it, so screens showing it refetch.
-   */
-  private async write<T>(shipmentId: string, send: () => Promise<T>): Promise<T> {
-    try {
-      return await send()
-    } catch (error) {
-      if (!isRefusedWrite(error)) this.cache.invalidateShipment(shipmentId)
-      throw error
+  refreshGoodsCatalog(shipmentId: string): void {
+    this.cache.invalidateCatalog(shipmentId);
+  }
+
+  refreshGoodsItems(shipmentId: string): void {
+    this.cache.invalidateGoods(shipmentId);
+  }
+
+  subscribe(
+    shipmentId: string,
+    listener: CustomsDeclarationEventListener,
+  ): () => void {
+    return this.cache.subscribe(shipmentId, listener);
+  }
+
+  private async readRevision(
+    shipmentId: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const revisionBefore = this.revisions.get(shipmentId);
+
+    const {revision} = await callPlatform(
+      shipmentId,
+      () =>
+        this.client.get(declarationPath(shipmentId), {
+          signal,
+          transform: parseRevision,
+        }),
+      dto => dto,
+    );
+
+    // A write that finished meanwhile knows better than this answer.
+    if (this.revisions.get(shipmentId) === revisionBefore) {
+      this.revisions.set(shipmentId, revision);
     }
+
+    return revision;
   }
 }

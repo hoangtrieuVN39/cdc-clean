@@ -10,211 +10,256 @@ import type {
   GoodsItemPage,
   GoodsItemPageRequest,
   UpdateGoodsItemsRequest,
-  UpdateGoodsItemsResponse,
-} from '../../application'
+} from '../../application';
+import {CustomsDeclarationCache} from '../cache/customs-declaration.cache';
 import {
-  CustomsDeclaration,
   CustomsDeclarationGoodsLimitExceededError,
-  CustomsDeclarationRevisionConflictError,
   GoodsCatalogItem,
   GoodsItem,
-} from '../../domain'
-import type { CustomsDeclarationCache } from '../cache/customs-declaration.cache'
+} from '../../domain';
 
-const DEFAULT_PAGE_SIZE = 50
-const MAX_GOODS_ITEMS = 200
+const DEFAULT_PAGE_SIZE = 50;
+const MAX_GOODS_ITEMS = 200;
 
 interface CatalogSeed {
-  id: string
-  name: string
-  itemCode: string
-  hsCode: string
-}
-
-interface ShipmentState {
-  revision: number
-  goodsItems: GoodsItem[]
+  id: string;
+  name: string;
+  itemCode: string;
+  hsCode: string;
 }
 
 const CATALOG_SEED: CatalogSeed[] = [
-  { id: 'cat-1', name: 'Áo thun cotton', itemCode: 'AT-001', hsCode: '61091000' },
-  { id: 'cat-2', name: 'Quần jean nam', itemCode: 'QJ-002', hsCode: '62034200' },
-  { id: 'cat-3', name: 'Giày thể thao', itemCode: 'GT-003', hsCode: '64041100' },
-  { id: 'cat-4', name: 'Túi xách da', itemCode: 'TX-004', hsCode: '42022100' },
-  { id: 'cat-5', name: 'Mũ lưỡi trai', itemCode: 'ML-005', hsCode: '65050090' },
-  // Enough rows to page through (DEFAULT_PAGE_SIZE) in the dialog, and in the goods table once imported.
-  ...Array.from({ length: 120 }, (_, index): CatalogSeed => {
-    const n = index + 6
-    return { id: `cat-${n}`, name: `Linh kiện điện tử loại ${n}`, itemCode: `LK-${String(n).padStart(3, '0')}`, hsCode: '85423900' }
-  }),
-]
+  {id: 'cat-1', name: 'Áo thun cotton', itemCode: 'AT-001', hsCode: '61091000'},
+  {id: 'cat-2', name: 'Quần jean nam', itemCode: 'QJ-002', hsCode: '62034200'},
+  {id: 'cat-3', name: 'Giày thể thao', itemCode: 'GT-003', hsCode: '64041100'},
+  {id: 'cat-4', name: 'Túi xách da', itemCode: 'TX-004', hsCode: '42022100'},
+  {id: 'cat-5', name: 'Mũ lưỡi trai', itemCode: 'ML-005', hsCode: '65050090'},
+  ...Array.from({length: 120}, (_, index): CatalogSeed => {
+    const itemNumber = index + 6;
 
-/** One page of `items`, using the item offset as the cursor. */
-function paginate<T>(items: T[], cursor?: string, limit = DEFAULT_PAGE_SIZE): { items: T[]; nextCursor: string | null } {
-  const start = cursor ? Number(cursor) : 0
-  const end = start + limit
-  return { items: items.slice(start, end), nextCursor: end < items.length ? String(end) : null }
+    return {
+      id: `cat-${itemNumber}`,
+      name: `Linh kiện điện tử loại ${itemNumber}`,
+      itemCode: `LK-${String(itemNumber).padStart(3, '0')}`,
+      hsCode: '85423900',
+    };
+  }),
+];
+
+function paginate<T>(
+  items: T[],
+  cursor?: string,
+  limit = DEFAULT_PAGE_SIZE,
+): {items: T[]; nextCursor: string | null} {
+  const start = cursor ? Number(cursor) : 0;
+  const end = start + limit;
+
+  return {
+    items: items.slice(start, end),
+    nextCursor: end < items.length ? String(end) : null,
+  };
 }
 
 /** REPOSITORY: in-memory stand-in for Platform, for local development only. No latency, no network failures. */
-export class MockCustomsDeclarationRepository implements CustomsDeclarationRepository, GoodsCatalogRepository {
-  private readonly shipments = new Map<string, ShipmentState>()
+export class MockCustomsDeclarationRepository
+  implements CustomsDeclarationRepository, GoodsCatalogRepository
+{
+  private readonly shipments = new Map<string, GoodsItem[]>();
 
-  constructor(private readonly cache: CustomsDeclarationCache) {}
+  constructor(private readonly cache = new CustomsDeclarationCache()) {}
 
-  // --- Reads (answered from the cache while fresh, like the HTTP repository) ---
-
-  getDeclaration(shipmentId: string, signal?: AbortSignal): Promise<CustomsDeclaration> {
-    return this.cache.readDeclaration(
-      shipmentId,
-      async (loadSignal) => {
-        loadSignal.throwIfAborted()
-        return this.declaration(shipmentId, this.shipment(shipmentId))
-      },
-      signal,
-    )
-  }
-
-  listGoodsItems(shipmentId: string, request?: GoodsItemPageRequest, signal?: AbortSignal): Promise<GoodsItemPage> {
+  async listGoodsItems(
+    shipmentId: string,
+    request?: GoodsItemPageRequest,
+    signal?: AbortSignal,
+  ): Promise<GoodsItemPage> {
     return this.cache.readGoodsItems(
       shipmentId,
       request,
-      async (loadSignal) => {
-        loadSignal.throwIfAborted()
-        return paginate(this.shipment(shipmentId).goodsItems, request?.cursor, request?.limit)
+      loadSignal => {
+        loadSignal.throwIfAborted();
+
+        return Promise.resolve(
+          paginate(
+            this.getOrInitGoodsItems(shipmentId),
+            request?.cursor,
+            request?.limit,
+          ),
+        );
       },
       signal,
-    )
+    );
   }
 
-  listGoodsCatalog(shipmentId: string, request?: GoodsCatalogPageRequest, signal?: AbortSignal): Promise<GoodsCatalogPage> {
+  async listGoodsCatalog(
+    shipmentId: string,
+    request?: GoodsCatalogPageRequest,
+    signal?: AbortSignal,
+  ): Promise<GoodsCatalogPage> {
     return this.cache.readCatalog(
       shipmentId,
       request,
-      async (loadSignal) => {
-        loadSignal.throwIfAborted()
-        const matching = this.catalog(this.shipment(shipmentId).goodsItems).filter((item) => item.matches(request?.q ?? ''))
-        return paginate(matching, request?.cursor, request?.limit)
+      loadSignal => {
+        loadSignal.throwIfAborted();
+
+        const matching = this.buildCatalogItems(
+          this.getOrInitGoodsItems(shipmentId),
+        ).filter(item => item.matches(request?.q ?? ''));
+
+        return Promise.resolve(
+          paginate(matching, request?.cursor, request?.limit),
+        );
       },
       signal,
-    )
+    );
   }
 
-  refreshGoodsCatalog(shipmentId: string): void {
-    this.cache.invalidateCatalog(shipmentId)
-  }
+  async importGoodsFromCatalog(
+    shipmentId: string,
+    request: GoodsImportRequest,
+    signal?: AbortSignal,
+  ): Promise<GoodsImportResponse> {
+    signal?.throwIfAborted();
 
-  subscribe(shipmentId: string, listener: CustomsDeclarationEventListener): () => void {
-    return this.cache.subscribe(shipmentId, listener)
-  }
+    const goodsItems = this.getOrInitGoodsItems(shipmentId);
 
-  // --- Writes ---
+    const notFound: string[] = [];
+    const skippedDuplicates: GoodsCatalogSkippedDuplicate[] = [];
+    const seedsToAdd: CatalogSeed[] = [];
 
-  async importGoodsFromCatalog(shipmentId: string, request: GoodsImportRequest, signal?: AbortSignal): Promise<GoodsImportResponse> {
-    signal?.throwIfAborted()
-    const state = this.shipment(shipmentId)
-    if (request.expectedRevision !== String(state.revision)) {
-      this.cache.invalidateShipment(shipmentId)
-      throw new CustomsDeclarationRevisionConflictError()
+    for (const catalogItemId of request.catalogItemIds) {
+      const seed = CATALOG_SEED.find(item => item.id === catalogItemId);
+
+      const matchedGoodsItems = seed
+        ? goodsItems.filter(goodsItem => goodsItem.itemCode === seed.itemCode)
+        : [];
+
+      if (!seed) {
+        notFound.push(catalogItemId);
+      } else if (matchedGoodsItems.length > 0) {
+        skippedDuplicates.push({
+          catalogItemId,
+          name: seed.name,
+          matchedGoodsItemIds: matchedGoodsItems.map(goodsItem => goodsItem.id),
+        });
+      } else {
+        seedsToAdd.push(seed);
+      }
     }
 
-    const notFound: string[] = []
-    const skippedDuplicates: GoodsCatalogSkippedDuplicate[] = []
-    const toAdd: CatalogSeed[] = []
-    for (const id of request.catalogItemIds) {
-      const seed = CATALOG_SEED.find((item) => item.id === id)
-      const matched = seed ? state.goodsItems.filter((goods) => goods.itemCode === seed.itemCode) : []
-      if (!seed) notFound.push(id)
-      else if (matched.length > 0) {
-        skippedDuplicates.push({ catalogItemId: id, name: seed.name, matchedGoodsItemIds: matched.map((goods) => goods.id) })
-      } else toAdd.push(seed)
+    if (goodsItems.length + seedsToAdd.length > MAX_GOODS_ITEMS) {
+      throw new CustomsDeclarationGoodsLimitExceededError();
     }
 
-    if (state.goodsItems.length + toAdd.length > MAX_GOODS_ITEMS) {
-      throw new CustomsDeclarationGoodsLimitExceededError()
-    }
-
-    const added = toAdd.map(
+    const addedGoodsItems = seedsToAdd.map(
       (seed, index) =>
         new GoodsItem({
           id: `goods-${seed.id}`,
-          position: state.goodsItems.length + index + 1,
+          position: index + 1,
           itemCode: seed.itemCode,
           hsCode: seed.hsCode,
           description: seed.name,
         }),
-    )
-    state.goodsItems.push(...added)
-    if (added.length > 0) state.revision += 1
+    );
 
-    const customsDeclaration = this.declaration(shipmentId, state)
-    this.cache.applyCatalogImport(shipmentId, customsDeclaration, {
-      added: added.length,
-      expectedRevision: request.expectedRevision,
-    })
+    const requestedPosition = request.position ?? goodsItems.length + 1;
+
+    const insertionIndex = Math.min(
+      Math.max(requestedPosition - 1, 0),
+      goodsItems.length,
+    );
+
+    if (addedGoodsItems.length > 0) {
+      const updatedGoodsItems = [...goodsItems];
+
+      updatedGoodsItems.splice(insertionIndex, 0, ...addedGoodsItems);
+
+      this.shipments.set(
+        shipmentId,
+        updatedGoodsItems.map(
+          (item, index) => new GoodsItem({...item, position: index + 1}),
+        ),
+      );
+
+      this.cache.invalidateDeclaration(shipmentId);
+    }
 
     return {
-      customsDeclaration,
       requested: request.catalogItemIds.length,
-      added: added.length,
+      added: addedGoodsItems.length,
       skippedDuplicates,
       notFound,
       droppedFields: [],
+    };
+  }
+
+  async updateGoodsItems(
+    shipmentId: string,
+    request: UpdateGoodsItemsRequest,
+  ): Promise<void> {
+    const goodsItems = this.getOrInitGoodsItems(shipmentId);
+    const updates = new Map(request.items.map(item => [item.id, item]));
+
+    this.shipments.set(
+      shipmentId,
+      goodsItems.map(item => {
+        const update = updates.get(item.id);
+
+        return update ? item.withEdits(update) : item;
+      }),
+    );
+
+    this.cache.updateGoodsItems(shipmentId, request.items);
+  }
+
+  refreshGoodsCatalog(shipmentId: string): void {
+    this.cache.invalidateCatalog(shipmentId);
+  }
+
+  refreshGoodsItems(shipmentId: string): void {
+    this.cache.invalidateGoods(shipmentId);
+  }
+
+  subscribe(
+    shipmentId: string,
+    listener: CustomsDeclarationEventListener,
+  ): () => void {
+    return this.cache.subscribe(shipmentId, listener);
+  }
+
+  private getOrInitGoodsItems(shipmentId: string): GoodsItem[] {
+    let items = this.shipments.get(shipmentId);
+    if (!items) {
+      items = [
+        new GoodsItem({
+          id: 'goods-1',
+          position: 1,
+          itemCode: 'AT-001',
+          hsCode: '61091000',
+          description: 'Áo thun cotton',
+        }),
+        new GoodsItem({
+          id: 'goods-2',
+          position: 2,
+          itemCode: null,
+          hsCode: '85171200',
+          description: 'Điện thoại di động',
+        }),
+      ];
+
+      this.shipments.set(shipmentId, items);
     }
+
+    return items;
   }
 
-  async updateGoodsItems(shipmentId: string, request: UpdateGoodsItemsRequest, signal?: AbortSignal): Promise<UpdateGoodsItemsResponse> {
-    signal?.throwIfAborted()
-    const state = this.shipment(shipmentId)
-    if (request.expectedRevision !== String(state.revision)) {
-      this.cache.invalidateShipment(shipmentId)
-      throw new CustomsDeclarationRevisionConflictError()
-    }
+  private buildCatalogItems(goodsItems: GoodsItem[]): GoodsCatalogItem[] {
+    const existingItemCodes = new Set(
+      goodsItems.map(goodsItem => goodsItem.itemCode),
+    );
 
-    const updates = new Map(request.items.map((item) => [item.id, item]))
-    state.goodsItems = state.goodsItems.map((item) => {
-      const update = updates.get(item.id)
-      return update
-        ? new GoodsItem({
-            id: item.id,
-            position: item.position,
-            itemCode: update.itemCode,
-            hsCode: update.hsCode,
-            description: update.description,
-          })
-        : item
-    })
-    state.revision += 1
-
-    const nextRevision = String(state.revision)
-    this.cache.applyGoodsItemsUpdate(shipmentId, request.expectedRevision, nextRevision)
-
-    return { revision: nextRevision }
-  }
-
-  private shipment(shipmentId: string): ShipmentState {
-    let state = this.shipments.get(shipmentId)
-    if (!state) {
-      state = {
-        revision: 1,
-        goodsItems: [
-          new GoodsItem({ id: 'goods-1', position: 1, itemCode: 'AT-001', hsCode: '61091000', description: 'Áo thun cotton' }),
-          new GoodsItem({ id: 'goods-2', position: 2, itemCode: null, hsCode: '85171200', description: 'Điện thoại di động' }),
-        ],
-      }
-      this.shipments.set(shipmentId, state)
-    }
-    return state
-  }
-
-  private declaration(shipmentId: string, state: ShipmentState): CustomsDeclaration {
-    return new CustomsDeclaration({ id: `declaration-${shipmentId}`, revision: String(state.revision), shipmentId })
-  }
-
-  private catalog(goodsItems: GoodsItem[]): GoodsCatalogItem[] {
-    const itemCodes = new Set(goodsItems.map((goods) => goods.itemCode))
     return CATALOG_SEED.map(
-      (seed) =>
+      seed =>
         new GoodsCatalogItem({
           ...seed,
           originCountryCode: 'VN',
@@ -222,8 +267,8 @@ export class MockCustomsDeclarationRepository implements CustomsDeclarationRepos
           unit2Code: null,
           importTariffCode: null,
           vatTariffCode: null,
-          inDeclaration: itemCodes.has(seed.itemCode),
+          inDeclaration: existingItemCodes.has(seed.itemCode),
         }),
-    )
+    );
   }
 }

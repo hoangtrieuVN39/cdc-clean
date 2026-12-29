@@ -46,11 +46,16 @@ export class GoodsCatalogItem {
     this.inDeclaration = inDeclaration
   }
 
-  /** Search matches "Mã hàng" (`itemCode`) or "Mô tả hàng hóa" (`name`), ignoring case and outer spaces. */
+  /** Search matches the item code or description, ignoring case and outer spaces. */
   matches(keyword: string): boolean {
-    const needle = keyword.trim().toLowerCase()
-    if (!needle) return true
-    return this.name.toLowerCase().includes(needle) || (this.itemCode ?? '').toLowerCase().includes(needle)
+    const normalizedKeyword = keyword.trim().toLowerCase()
+    if (!normalizedKeyword) {
+      return true
+    }
+    return (
+      this.name.toLowerCase().includes(normalizedKeyword) ||
+      (this.itemCode ?? '').toLowerCase().includes(normalizedKeyword)
+    )
   }
 
   

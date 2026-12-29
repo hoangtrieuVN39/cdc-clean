@@ -8,7 +8,6 @@ import {
   readString,
   readStringItem,
 } from '@/lib/validation/fields'
-import { readCustomsDeclarationFields } from './customs-declaration.parser'
 import {
   GOODS_CATALOG_DROP_REASONS,
   GoodsCatalogDroppedFieldDTO,
@@ -67,7 +66,7 @@ export function parseGoodsImportResponse(payload: unknown): GoodsImportResponseD
   const summaryPath = `${path}.catalogImport`
   const summary = readRecord(record.catalogImport, summaryPath)
   return {
-    ...readCustomsDeclarationFields(record, path),
+    revision: readString(record, 'revision', path),
     catalogImport: {
       requested: readNumber(summary, 'requested', summaryPath),
       added: readNumber(summary, 'added', summaryPath),

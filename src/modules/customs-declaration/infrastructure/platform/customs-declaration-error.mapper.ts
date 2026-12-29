@@ -10,8 +10,10 @@ import {
 } from '../../domain'
 
 /** Platform puts a stable `code` at the top of its error body; `message` is for humans. */
-function errorBody(payload: unknown): { code?: string; message?: string } {
-  if (!isRecord(payload)) return {}
+function extractErrorBody(payload: unknown): { code?: string; message?: string } {
+  if (!isRecord(payload)) {
+    return {}
+  }
   return {
     code: typeof payload.code === 'string' ? payload.code : undefined,
     message: typeof payload.message === 'string' ? payload.message : undefined,
@@ -22,10 +24,16 @@ function fromPlatformApiError(error: PlatformApiError, shipmentId: string): Erro
   const options = { cause: error }
 
   if (error.code === 'HTTP_ERROR') {
-    const { code, message } = errorBody(error.payload)
-    if (error.status === 404) return new CustomsDeclarationNotFoundError(shipmentId, options)
-    if (error.status === 409 && code === 'REVISION_CONFLICT') return new CustomsDeclarationRevisionConflictError(options)
-    if (error.status === 422 && code === 'GOODS_LIMIT_EXCEEDED') return new CustomsDeclarationGoodsLimitExceededError(options)
+    const { code, message } = extractErrorBody(error.payload)
+    if (error.status === 404) {
+      return new CustomsDeclarationNotFoundError(shipmentId, options)
+    }
+    if (error.status === 409 && code === 'REVISION_CONFLICT') {
+      return new CustomsDeclarationRevisionConflictError(options)
+    }
+    if (error.status === 422 && code === 'GOODS_LIMIT_EXCEEDED') {
+      return new CustomsDeclarationGoodsLimitExceededError(options)
+    }
     if (error.status === 400 || error.status === 422) {
       return new CustomsDeclarationValidationError(message ?? `Platform rejected the request (${error.status})`, options)
     }
@@ -44,8 +52,12 @@ function fromPlatformApiError(error: PlatformApiError, shipmentId: string): Erro
  * as is, so a cancelled request is never reported as a failure.
  */
 export function toCustomsDeclarationError(error: unknown, shipmentId: string): unknown {
-  if (error instanceof DOMException && error.name === 'AbortError') return error
-  if (isPlatformApiError(error)) return fromPlatformApiError(error, shipmentId)
+  if (error instanceof DOMException && error.name === 'AbortError') {
+    return error
+  }
+  if (isPlatformApiError(error)) {
+    return fromPlatformApiError(error, shipmentId)
+  }
   if (error instanceof MalformedDataError) {
     return new CustomsDeclarationUnavailableError(`Platform sent malformed data at "${error.field}"`, false, {
       cause: error,

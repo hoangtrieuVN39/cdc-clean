@@ -1,4 +1,4 @@
-import { asSingleton, createToken, type AppModule, type Provider } from '@logiup/frontend-core'
+import { asSingleton, type AppModule, type Provider } from '@logiup/frontend-core'
 
 import { CustomsDeclarationService, GoodsCatalogService, ImportGoodsFromCatalogUseCase } from '../application'
 import {
@@ -8,7 +8,9 @@ import {
   MockCustomsDeclarationRepository,
 } from '../infrastructure'
 import { ANALYTICS, CLOCK, ID_GENERATOR, PLATFORM_API_CLIENT } from '@/shared/di/tokens'
+import { ReadCache } from '@/lib/infrastructure/read-cache'
 import {
+  CUSTOMS_DECLARATION_CACHE,
   CUSTOMS_DECLARATION_DATA_ADAPTER,
   CUSTOMS_DECLARATION_REPOSITORY,
   CUSTOMS_DECLARATION_SERVICE,
@@ -18,12 +20,9 @@ import {
   IMPORT_GOODS_FROM_CATALOG_USE_CASE,
 } from './tokens'
 
-/** Module-internal: the read cache both repositories go through, and the source of their events. */
-const CUSTOMS_DECLARATION_CACHE = createToken<CustomsDeclarationCache>('customs-declaration.cache')
-
 export type RuntimeMode = 'development' | 'test' | 'production'
 
-export interface CustomsDeclarationDiOptions {
+interface CustomsDeclarationDiOptions {
   mockRequested: boolean
   mode: RuntimeMode
 }
@@ -31,10 +30,14 @@ export interface CustomsDeclarationDiOptions {
 export const shouldUseCustomsDeclarationMock = ({ mockRequested, mode }: CustomsDeclarationDiOptions) =>
   mockRequested && mode !== 'production'
 
-export function customsDeclarationProviders(options: CustomsDeclarationDiOptions): Provider[] {
+/** Creates providers for the customs-declaration feature and its transport adapter. */
+function customsDeclarationProviders(options: CustomsDeclarationDiOptions): Provider[] {
   const useMock = shouldUseCustomsDeclarationMock(options)
   return [
-    asSingleton(CUSTOMS_DECLARATION_CACHE, ({ container }) => new CustomsDeclarationCache(container.resolve(CLOCK))),
+    asSingleton(
+      CUSTOMS_DECLARATION_CACHE,
+      ({ container }) => new CustomsDeclarationCache(new ReadCache(container.resolve(CLOCK))),
+    ),
     asSingleton(CUSTOMS_DECLARATION_DATA_ADAPTER, ({ container }) =>
       useMock
         ? new MockCustomsDeclarationRepository(container.resolve(CUSTOMS_DECLARATION_CACHE))
@@ -48,7 +51,11 @@ export function customsDeclarationProviders(options: CustomsDeclarationDiOptions
     asSingleton(
       CUSTOMS_DECLARATION_TELEMETRY,
       ({ container }) =>
-        new CustomsDeclarationTelemetry(container.resolve(ANALYTICS), container.resolve(CLOCK), container.resolve(ID_GENERATOR)),
+        new CustomsDeclarationTelemetry(
+          container.resolve(ANALYTICS),
+          container.resolve(CLOCK),
+          container.resolve(ID_GENERATOR),
+        ),
     ),
     asSingleton(
       CUSTOMS_DECLARATION_SERVICE,
@@ -69,6 +76,7 @@ export function customsDeclarationProviders(options: CustomsDeclarationDiOptions
   ]
 }
 
+/** Registers the customs-declaration module with the application composition root. */
 export function createCustomsDeclarationModules(options: CustomsDeclarationDiOptions): AppModule[] {
   return [{ name: 'customs-declaration', providers: customsDeclarationProviders(options) }]
 }

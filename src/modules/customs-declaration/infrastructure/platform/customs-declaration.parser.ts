@@ -1,19 +1,9 @@
 import { readArray, readNullableString, readNumber, readRecord, readString } from '@/lib/validation/fields'
-import { JsonRecord } from '@/lib/validation/json-record'
-import { CustomsDeclarationDTO, GoodsItemDTO, GoodsItemPageDTO, UpdateGoodsItemsDTO } from './customs-declaration.dto'
+import { GoodsItemDTO, GoodsItemPageDTO, RevisionDTO } from './customs-declaration.dto'
 
-/** Reads the declaration fields from an already-checked record; shared with the import response. */
-export function readCustomsDeclarationFields(record: JsonRecord, path: string): CustomsDeclarationDTO {
-  return {
-    id: readString(record, 'id', path),
-    shipmentId: readString(record, 'shipmentId', path),
-    revision: readString(record, 'revision', path),
-  }
-}
-
-export function parseCustomsDeclaration(payload: unknown): CustomsDeclarationDTO {
+export function parseRevision(payload: unknown): RevisionDTO {
   const path = 'customsDeclaration'
-  return readCustomsDeclarationFields(readRecord(payload, path), path)
+  return { revision: readString(readRecord(payload, path), 'revision', path) }
 }
 
 function parseGoodsItem(value: unknown, path: string): GoodsItemDTO {
@@ -38,9 +28,4 @@ export function parseGoodsItemPage(payload: unknown): GoodsItemPageDTO {
     items: readArray(record, 'items', path, parseGoodsItem),
     nextCursor: readNullableString(record, 'nextCursor', path),
   }
-}
-
-export function parseUpdateGoodsItemsResponse(payload: unknown): UpdateGoodsItemsDTO {
-  const path = 'updateGoodsItems'
-  return { revision: readString(readRecord(payload, path), 'revision', path) }
 }

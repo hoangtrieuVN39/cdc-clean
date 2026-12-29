@@ -1,8 +1,8 @@
-import type { GoodsItemPage, UpdateGoodsItemsResponse } from '../../application'
-import { CustomsDeclaration, GoodsItem } from '../../domain'
-import { CustomsDeclarationDTO, GoodsItemDTO, GoodsItemPageDTO } from './customs-declaration.dto'
+import type { GoodsItemPage } from '../../application'
+import { GoodsItem } from '../../domain'
+import { GoodsItemDTO, GoodsItemPageDTO } from './customs-declaration.dto'
 
-export function toGoodsItem(dto: GoodsItemDTO): GoodsItem {
+function toGoodsItem(dto: GoodsItemDTO): GoodsItem {
   return new GoodsItem({
     id: dto.id,
     position: dto.position,
@@ -17,16 +17,4 @@ export function toGoodsItemPage(dto: GoodsItemPageDTO): GoodsItemPage {
     items: dto.items.map(toGoodsItem),
     nextCursor: dto.nextCursor,
   }
-}
-
-export function toCustomsDeclaration(dto: CustomsDeclarationDTO): CustomsDeclaration {
-  return new CustomsDeclaration({
-    id: dto.id,
-    revision: dto.revision,
-    shipmentId: dto.shipmentId,
-  })
-}
-
-export function toUpdateGoodsItemsResponse(dto: { revision: string }): UpdateGoodsItemsResponse {
-  return { revision: dto.revision }
 }

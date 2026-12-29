@@ -19,10 +19,5 @@ export interface UpdateGoodsItemInput {
 }
 
 export interface UpdateGoodsItemsRequest {
-  expectedRevision: string
   items: UpdateGoodsItemInput[]
-}
-
-export interface UpdateGoodsItemsResponse {
-  revision: string
 }

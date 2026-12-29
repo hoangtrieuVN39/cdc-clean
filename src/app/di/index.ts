@@ -2,7 +2,7 @@ import { createAppCore, type AppCore } from '@logiup/frontend-core'
 
 import { createInfrastructureModule } from '@/shared/di/infrastructure'
 import { createCustomsDeclarationModules, type RuntimeMode } from '@/modules/customs-declaration'
-export interface WebAppOptions {
+interface WebAppOptions {
   platformBaseUrl: string
   mode: RuntimeMode
   /** Asks for the in-memory customs mock; ignored in production. */

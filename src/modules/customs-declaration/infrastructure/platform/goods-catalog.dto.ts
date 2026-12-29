@@ -1,5 +1,3 @@
-import { CustomsDeclarationDTO } from './customs-declaration.dto'
-
 /** One row of `GET .../goods-catalog` (CustomsGoodsCatalogItemResponseDto), fields this module reads. */
 export type GoodsCatalogItemDTO = {
   id: string
@@ -35,7 +33,7 @@ export type GoodsCatalogDroppedFieldDTO = {
 }
 
 /** The `catalogImport` block (CustomsGoodsCatalogImportSummaryResponseDto). */
-export type GoodsImportSummaryDTO = {
+type GoodsImportSummaryDTO = {
   requested: number
   added: number
   skippedDuplicates: GoodsCatalogSkippedDuplicateDTO[]
@@ -43,7 +41,8 @@ export type GoodsImportSummaryDTO = {
   droppedFields: GoodsCatalogDroppedFieldDTO[]
 }
 
-/** `POST .../goods/from-catalog` (ImportCustomsGoodsFromCatalogResponseDto): the declaration plus `catalogImport`. */
-export type GoodsImportResponseDTO = CustomsDeclarationDTO & {
+/** `POST .../goods/from-catalog` (ImportCustomsGoodsFromCatalogResponseDto). */
+export type GoodsImportResponseDTO = {
+  revision: string
   catalogImport: GoodsImportSummaryDTO
 }

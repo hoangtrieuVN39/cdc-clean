@@ -3,10 +3,8 @@
  * type-checked by the parsers. Fields the module does not use are left out on purpose.
  */
 
-/** `GET /api/v1/shipments/{shipmentId}/customs-declaration` (CustomsDeclarationResponseDto). */
-export interface CustomsDeclarationDTO {
-  readonly id: string
-  readonly shipmentId: string
+/** The part of `GET .../customs-declaration` and of the `PUT .../goods` answer this module reads. */
+export interface RevisionDTO {
   readonly revision: string
 }
 
@@ -17,7 +15,7 @@ export interface GoodsItemDTO {
   readonly data: GoodsItemDataDTO
 }
 
-export interface GoodsItemDataDTO {
+interface GoodsItemDataDTO {
   readonly itemCode: string | null
   readonly hsCode: string | null
   readonly description: string | null
@@ -27,9 +25,4 @@ export interface GoodsItemDataDTO {
 export interface GoodsItemPageDTO {
   readonly items: GoodsItemDTO[]
   readonly nextCursor: string | null
-}
-
-/** `PUT .../goods` response after editing rows. */
-export interface UpdateGoodsItemsDTO {
-  readonly revision: string
 }

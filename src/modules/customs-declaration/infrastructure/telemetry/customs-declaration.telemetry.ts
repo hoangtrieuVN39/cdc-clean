@@ -10,18 +10,18 @@ import type {
 export class CustomsDeclarationTelemetry implements CustomsDeclarationTelemetryPort {
   private analytics: Analytics
   private clock: Clock
-  private ids: IdGenerator
+  private idGenerator: IdGenerator
 
-  constructor(analytics: Analytics, clock: Clock, ids: IdGenerator) {
+  constructor(analytics: Analytics, clock: Clock, idGenerator: IdGenerator) {
     this.analytics = analytics
     this.clock = clock
-    this.ids = ids
+    this.idGenerator = idGenerator
   }
 
   startGoodsCatalogImport({ requestedCount }: { requestedCount: number }): GoodsCatalogImportOperation {
-    const operationId = this.ids.next()
+    const operationId = this.idGenerator.next()
     const startedAt = this.clock.now()
-    const durationMs = () => this.clock.now() - startedAt
+    const getDurationMs = () => this.clock.now() - startedAt
     this.capture('customs_goods_catalog_import_started', { requested_count: requestedCount, operation_id: operationId })
     return {
       succeeded: (counts) =>
@@ -31,14 +31,14 @@ export class CustomsDeclarationTelemetry implements CustomsDeclarationTelemetryP
             added_count: counts.addedCount,
             skipped_count: counts.skippedCount,
             not_found_count: counts.notFoundCount,
-            duration_ms: durationMs(),
+            duration_ms: getDurationMs(),
             operation_id: operationId,
           }),
       failed: (errorCode) =>
         this.capture('customs_goods_catalog_import_failed',
           {
             error_code: errorCode,
-            duration_ms: durationMs(),
+            duration_ms: getDurationMs(),
             operation_id: operationId,
           }),
     }
