@@ -37,13 +37,6 @@
     ".next/dev/types/**/*.ts"
   ],
   "exclude": [
-    "node_modules",
-    "desktop/main",
-    "desktop/preload",
-    "desktop/workers",
-    "desktop/windows",
-    "desktop/scripts",
-    "desktop/e2e",
-    "electron.vite.config.ts"
+    "node_modules"
   ]
 }
