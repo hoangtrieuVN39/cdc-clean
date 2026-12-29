@@ -1,114 +1,152 @@
-'use client'
+'use client';
 
-import { PackageOpen } from '@logiup/icons'
+import {PackageOpen} from '@logiup/icons';
 import {
   DataTable,
   Empty,
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
-  TooltipProvider,
   type DataTableColumn,
-} from '@logiup/ui'
-import { useMemo } from 'react'
+} from '@logiup/ui';
+import {useMemo} from 'react';
 
-import type { GoodsItem, GoodsItemEditField } from '@/modules/customs-declaration'
-import { COLOR } from '@/shared/ui/design-tokens'
-import { useT } from '@/app/customs-declaration/i18n/i18n'
-import { useGoods } from '../hooks/use-goods'
+import type {GoodsItem} from '@/modules/customs-declaration';
+import type {PaginatedList} from '@/shared/hooks/use-cursor-pagination';
+import {COLOR} from '@/shared/ui/design-tokens';
+import {EditableCell} from '@/shared/ui/editable-cell';
+import {LoadErrorBanner} from '@/shared/ui/load-error-banner';
+import {
+  HEADER_ROW_HEIGHT_PX,
+  HEADER_ROW_STYLE,
+  HEADER_TEXT_CLASS,
+  ROW_CLASS,
+} from '@/shared/ui/table-style';
+import {useT} from '@/app/customs-declaration/i18n/i18n';
 
-import { GoodsCellInput } from './goods-cell-input'
-import { LoadMoreError } from './load-more-error'
-import { HEADER_ROW_HEIGHT_PX, HEADER_ROW_STYLE, HEADER_TEXT_CLASS, ROW_CLASS } from './table-style'
+import type {GoodsEditState} from '../model/goods-edit-draft';
+import {GoodsSaveIndicator} from './goods-save-indicator';
 
-/** The declaration's goods rows. Item code, HS code and description are inputs; the next page loads as the user nears the bottom. */
-export function GoodsTable() {
-  const t = useT()
-  const { items, loading, error: loadError, reload, hasMore, loadingMore, loadMoreError, loadMore } = useGoods()
+const TABLE_CONFIG = {
+  rowKey: (item: GoodsItem) => item.id,
+  getRowLabel: (item: GoodsItem) => item.description ?? item.id,
+  rowClassName: () => ROW_CLASS,
+  skeletonRowCount: 5,
+  estimatedRowHeight: 44,
+  headerRowStyle: HEADER_ROW_STYLE,
+  headerRowHeight: HEADER_ROW_HEIGHT_PX,
+  headerTextClassName: HEADER_TEXT_CLASS,
+} as const;
 
-  const columns = useMemo<DataTableColumn<GoodsItem>[]>(() => {
-    const editable = (
-      field: GoodsItemEditField,
-      headerKey: 'goodsColumnItemCode' | 'goodsColumnHsCode' | 'goodsColumnDescription',
-      width: string,
-    ): DataTableColumn<GoodsItem> => ({
-      key: field,
-      header: t(headerKey),
-      width,
-      render: (item) => (
-        <GoodsCellInput
-          item={item}
-          field={field}
-          label={t('goodsEditCellLabel', { column: t(headerKey), position: item.position })}
-          errorText={t('goodsEditHsCodeInvalid')}
-        />
-      ),
-    })
-    return [
+const EDITABLE_COLUMNS = [
+  {field: 'itemCode', headerKey: 'goodsColumnItemCode', width: '15%'},
+  {field: 'hsCode', headerKey: 'goodsColumnHsCode', width: '15%'},
+  {field: 'description', headerKey: 'goodsColumnDescription', width: '64%'},
+] as const;
+
+interface GoodsTableProps {
+  goodsItems: PaginatedList<GoodsItem>;
+  goodsEdit: GoodsEditState;
+}
+
+/** Goods-row table with editable cells and the save status above it. */
+export function GoodsTable({goodsItems, goodsEdit}: GoodsTableProps) {
+  const t = useT();
+
+  // Define columns. Position is read-only and the remaining fields are editable.
+  const columns = useMemo<DataTableColumn<GoodsItem>[]>(
+    () => [
       {
         key: 'position',
-        header: <div className="flex justify-center">{t('goodsColumnIndex')}</div>,
+        header: (
+          <div className="flex justify-center">{t('goodsColumnIndex')}</div>
+        ),
         width: '6%',
-        render: (item) => <div className="flex justify-center text-xs">{item.position}</div>,
+        render: item => (
+          <div className="flex justify-center text-xs">{item.position}</div>
+        ),
       },
-      editable('itemCode', 'goodsColumnItemCode', '15%'),
-      editable('hsCode', 'goodsColumnHsCode', '15%'),
-      editable('description', 'goodsColumnDescription', '64%'),
-    ]
-  }, [t])
+      ...EDITABLE_COLUMNS.map(({field, headerKey, width}) => ({
+        key: field,
+        header: t(headerKey),
+        width,
+        render: (item: GoodsItem) => (
+          <EditableCell
+            value={goodsEdit.valueOf(item, field)}
+            label={t('goodsEditCellLabel', {
+              column: t(headerKey),
+              position: item.position,
+            })}
+            unsaved={goodsEdit.isUnsaved(item, field)}
+            invalid={goodsEdit.isInvalid(item, field)}
+            errorText={t('goodsEditHsCodeInvalid')}
+            onChange={value => goodsEdit.setField(item, field, value)}
+          />
+        ),
+      })),
+    ],
+    [
+      t,
+      goodsEdit.valueOf,
+      goodsEdit.isUnsaved,
+      goodsEdit.isInvalid,
+      goodsEdit.setField,
+    ],
+  );
 
-  if (items.length === 0 && loadError !== null && loadError !== undefined) {
+  const emptyState = (
+    <Empty className="py-6">
+      <EmptyHeader>
+        <EmptyMedia variant="icon">
+          <PackageOpen />
+        </EmptyMedia>
+        <EmptyTitle>{t('goodsEmpty')}</EmptyTitle>
+      </EmptyHeader>
+    </Empty>
+  );
+
+  // Show a retry banner when the first page fails.
+  if (goodsItems.error != null) {
     return (
-      <div
-        role="alert"
-        className="flex items-center justify-between gap-2 rounded-lg border bg-card px-3 py-2"
-        style={{ borderColor: COLOR.orange, color: COLOR.orange }}
-      >
-        <p className="text-sm">{t('goodsLoadFailed')}</p>
-        <button
-          type="button"
-          onClick={reload}
-          className="cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-bold"
-          style={{ borderColor: COLOR.orange }}
-        >
-          {t('retry')}
-        </button>
-      </div>
-    )
+      <LoadErrorBanner
+        message={t('goodsLoadFailed')}
+        retryLabel={t('retry')}
+        onRetry={goodsItems.reload}
+        className="rounded-lg border"
+      />
+    );
   }
 
   return (
-    <TooltipProvider delayDuration={150}>
-      <div className="h-[420px] overflow-hidden border-[0.5px] bg-card" style={{ borderColor: COLOR.tableBorder }}>
-        <DataTable
-          columns={columns}
-          data={items}
-          rowKey={(item) => item.id}
-          getRowLabel={(item) => item.description ?? item.id}
-          loading={loading}
-          skeletonRowCount={5}
-          estimatedRowHeight={44}
-          hasMore={hasMore}
-          isLoadingMore={loadingMore}
-          onEndReached={loadMore}
-          loadingMoreLabel={t('goodsLoadingMore')}
-          rowClassName={() => ROW_CLASS}
-          headerRowStyle={HEADER_ROW_STYLE}
-          headerRowHeight={HEADER_ROW_HEIGHT_PX}
-          headerTextClassName={HEADER_TEXT_CLASS}
-          emptyState={
-            <Empty className="py-6">
-              <EmptyHeader>
-                <EmptyMedia variant="icon">
-                  <PackageOpen />
-                </EmptyMedia>
-                <EmptyTitle>{t('goodsEmpty')}</EmptyTitle>
-              </EmptyHeader>
-            </Empty>
-          }
-        />
+    <>
+      <GoodsSaveIndicator status={goodsEdit.status} onRetry={goodsEdit.save} />
+      <div
+        className="flex h-[420px] flex-col overflow-hidden border-[0.5px] bg-card"
+        style={{borderColor: COLOR.tableBorder}}
+      >
+        <div className="min-h-0 flex-1">
+          <DataTable
+            {...TABLE_CONFIG}
+            columns={columns}
+            data={goodsItems.items}
+            loading={goodsItems.loading}
+            isLoadingMore={goodsItems.loadingMore}
+            // DataTable refires onEndReached while hasMore is true, so a failed page must wait for the retry button.
+            hasMore={goodsItems.hasMore && goodsItems.loadMoreError == null}
+            onEndReached={goodsItems.loadMore}
+            emptyState={emptyState}
+          />
+        </div>
+        {goodsItems.loadMoreError != null && (
+          <LoadErrorBanner
+            message={t('goodsLoadFailed')}
+            retryLabel={t('retry')}
+            onRetry={goodsItems.loadMore}
+            disabled={goodsItems.loadingMore}
+            className="border-t"
+          />
+        )}
       </div>
-      {loadMoreError !== null && loadMoreError !== undefined && <LoadMoreError />}
-    </TooltipProvider>
-  )
+    </>
+  );
 }

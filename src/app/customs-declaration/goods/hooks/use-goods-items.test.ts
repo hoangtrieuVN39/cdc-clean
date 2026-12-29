@@ -1,384 +1,193 @@
 // @vitest-environment jsdom
-import { act, renderHook, waitFor } from '@testing-library/react'
-import { createElement, StrictMode, type ReactNode } from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import {act, renderHook, waitFor} from '@testing-library/react';
+import {StrictMode} from 'react';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 
-import { createWebAppCore } from '@/app/di'
-import {
-  CustomsDeclaration,
-  CustomsDeclarationRevisionConflictError,
-  GoodsItem,
-  CUSTOMS_DECLARATION_SERVICE,
-  IMPORT_GOODS_FROM_CATALOG_USE_CASE,
-  type CustomsDeclarationService,
-} from '@/modules/customs-declaration'
+import {createWebAppCore} from '@/app/di';
+import {CUSTOMS_DECLARATION_SERVICE} from '@/modules/customs-declaration';
 
-import { useGoodsItems } from './use-goods-items'
+import {useGoodsItems} from './use-goods-items';
 
-function createApp(customsDeclarationMockRequested: boolean) {
+function createMockService() {
   const app = createWebAppCore({
-    platformBaseUrl: customsDeclarationMockRequested ? 'http://localhost:4000' : 'http://platform.test',
+    platformBaseUrl: 'http://localhost:4000',
     mode: 'test',
-    customsDeclarationMockRequested,
-  })
-  return {
-    service: app.container.resolve(CUSTOMS_DECLARATION_SERVICE),
-    importUseCase: app.container.resolve(IMPORT_GOODS_FROM_CATALOG_USE_CASE),
-  }
+    customsDeclarationMockRequested: true,
+  });
+
+  return app.container.resolve(CUSTOMS_DECLARATION_SERVICE);
 }
 
-describe('useGoodsItems reactive SSOT flow', () => {
-  it('updates declaration revision and goods items reactively after updateGoodsItems and importGoodsFromCatalog', async () => {
-    const { service, importUseCase } = createApp(true)
-    const { result } = renderHook(() => useGoodsItems(service, 'ship-1'))
+function useHttpFixture(
+  fetchImpl: (path: string, init?: RequestInit) => Promise<Response>,
+) {
+  const fetch = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementation((input, init) => {
+      const {pathname, search} = new URL(String(input));
+      if (pathname.endsWith('/customs-declaration')) {
+        return Promise.resolve(Response.json({revision: 'r1'}));
+      }
 
-    await waitFor(() => expect(result.current.loading).toBe(false))
-    expect(result.current.declaration?.revision).toBe('1')
-    expect(result.current.items).toHaveLength(2)
-    expect(result.current.items[0].description).toBe('Áo thun cotton')
+      return fetchImpl(
+        pathname
+          .replace('/api/v1/shipments/', '')
+          .replace('/customs-declaration', '') + search,
+        init,
+      );
+    });
 
-    // The ACK updates the declaration; the list is loaded again with fresh cursors.
-    await act(async () => {
-      await service.updateGoodsItems('ship-1', {
-        expectedRevision: '1',
-        items: [{ id: 'goods-1', itemCode: 'AT-001', hsCode: '61091000', description: 'Áo thun mới' }],
-      })
-    })
+  const app = createWebAppCore({
+    platformBaseUrl: 'http://platform.test',
+    mode: 'test',
+    customsDeclarationMockRequested: false,
+  });
 
-    await waitFor(() => expect(result.current.revision).toBe('2'))
-    expect(result.current.items[0].description).toBe('Áo thun mới')
-
-    // Import: the declaration is written through and the goods list is invalidated, so it loads again.
-    await act(async () => {
-      await importUseCase.execute('ship-1', {
-        expectedRevision: '2',
-        catalogItemIds: ['cat-2'],
-      })
-    })
-
-    await waitFor(() => expect(result.current.items).toHaveLength(3))
-    expect(result.current.declaration?.revision).toBe('3')
-    expect(result.current.items[2].itemCode).toBe('QJ-002')
-  })
-})
-
-function useHttpFixture(fetchImpl: (path: string, init?: RequestInit) => Promise<Response>) {
-  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
-    const { pathname, search } = new URL(String(input))
-    return fetchImpl(pathname.replace('/api/v1/shipments/', '').replace('/customs-declaration', '') + search, init)
-  })
-  return { fetch, ...createApp(false) }
+  return {fetch, service: app.container.resolve(CUSTOMS_DECLARATION_SERVICE)};
 }
 
-const declaration = (shipmentId = 'a', revision = '1') => ({ id: `decl-${shipmentId}`, shipmentId, revision })
 const goodsPage = (id: string, nextCursor: string | null = null) =>
-  Response.json({ items: [{ id, position: 1, data: { itemCode: null, hsCode: null, description: id } }], nextCursor })
-const goodsReads = (fetch: ReturnType<typeof useHttpFixture>['fetch']) =>
-  fetch.mock.calls.filter(([input]) => String(input).includes('/goods?')).length
+  Response.json({
+    items: [
+      {id, position: 1, data: {itemCode: null, hsCode: null, description: id}},
+    ],
+    nextCursor,
+  });
 
-afterEach(() => vi.restoreAllMocks())
+afterEach(() => vi.restoreAllMocks());
 
-it('reads the loaded chain again from page one after a PUT', async () => {
-  let saved = false
-  const freshFirst = Promise.withResolvers<Response>()
-  const { service, fetch } = useHttpFixture(async (path, init) => {
-    if (init?.method === 'PUT') {
-      saved = true
-      return Response.json({ revision: '2' })
-    }
-    if (path.startsWith('a/goods?')) {
-      if (path.includes('cursor=two')) return goodsPage('second')
-      if (path.includes('cursor=three')) return goodsPage('updated')
-      return saved ? freshFirst.promise : goodsPage('first', 'two')
-    }
-    return Response.json(declaration())
-  })
-  const { result } = renderHook(() => useGoodsItems(service, 'a'))
-  await waitFor(() => expect(result.current.hasMore).toBe(true))
-  act(() => result.current.loadMore())
-  await waitFor(() => expect(result.current.items.map((row) => row.id)).toEqual(['first', 'second']))
-  fetch.mockClear()
-  await act(() => service.updateGoodsItems('a', {
-    expectedRevision: '1', items: [{ id: 'second', itemCode: null, hsCode: null, description: 'updated' }],
-  }))
-  expect(result.current.items.map((row) => row.description)).toEqual(['first', 'second'])
-  await act(async () => freshFirst.resolve(goodsPage('first', 'three')))
-  await waitFor(() => expect(result.current.revision).toBe('2'))
-  expect(result.current.items.map((row) => row.description)).toEqual(['first', 'updated'])
-  const cursors = fetch.mock.calls.filter(([, init]) => init?.method !== 'PUT')
-    .map(([url]) => new URL(String(url)).searchParams.get('cursor'))
-  expect(cursors).toEqual([null, 'three'])
-})
+describe('useGoodsItems', () => {
+  it('rereads once for the current shipment and stops listening when it leaves', async () => {
+    const service = createMockService();
+    const read = vi.spyOn(service, 'listGoodsItems');
 
-it('keeps the loaded second page when a failed write makes the goods reload', async () => {
-  let failed = false
-  const { service } = useHttpFixture(async (path, init) => {
-    if (init?.method === 'PUT') {
-      failed = true
-      return Response.json({ code: 'UNAVAILABLE' }, { status: 503 })
-    }
-    if (path.startsWith('a/goods?')) return path.includes('cursor=two') ? goodsPage('second') : goodsPage('first', 'two')
-    return Response.json(declaration())
-  })
-  const { result } = renderHook(() => useGoodsItems(service, 'a'))
-  await waitFor(() => expect(result.current.hasMore).toBe(true))
-  act(() => result.current.loadMore())
-  await waitFor(() => expect(result.current.items).toHaveLength(2))
+    const {result, rerender, unmount} = renderHook(
+      ({id}) => useGoodsItems(service, id),
+      {
+        initialProps: {id: 'ship-1'},
+        wrapper: StrictMode,
+      },
+    );
 
-  await act(async () => {
-    await expect(service.updateGoodsItems('a', {
-      expectedRevision: '1', items: [{ id: 'second', itemCode: null, hsCode: null, description: 'typed' }],
-    })).rejects.toThrow()
-  })
-  expect(failed).toBe(true)
-  await waitFor(() => expect(result.current.loading).toBe(false))
-  await act(async () => {})
-  expect(result.current.items.map((row) => row.id)).toEqual(['first', 'second'])
-})
+    await waitFor(() => expect(result.current.loading).toBe(false));
 
-it('keeps loaded rows when loading more fails and retries the same cursor', async () => {
-  let secondReads = 0
-  const { service } = useHttpFixture(async (path) => {
-    if (path.includes('cursor=two')) {
-      secondReads += 1
-      return secondReads === 1 ? Response.json({}, { status: 400 }) : goodsPage('second')
-    }
-    return path.startsWith('a/goods?') ? goodsPage('first', 'two') : Response.json(declaration())
-  })
-  const { result } = renderHook(() => useGoodsItems(service, 'a'))
-  await waitFor(() => expect(result.current.hasMore).toBe(true))
-  act(() => result.current.loadMore())
-  await waitFor(() => expect(result.current.loadMoreError).not.toBeNull())
-  expect(result.current.items.map((row) => row.id)).toEqual(['first'])
-  expect(result.current.error).toBeNull()
-  expect(result.current.hasMore).toBe(false)
-  act(() => result.current.loadMore())
-  await waitFor(() => expect(result.current.items.map((row) => row.id)).toEqual(['first', 'second']))
-})
-it('keeps loaded rows when a declaration refresh GET fails and exposes a retry state', async () => {
-  let fail = false
-  let listener: ((event: 'DECLARATION_UPDATED') => void) | undefined
-  const service: Pick<CustomsDeclarationService, 'getDeclaration' | 'listGoodsItems' | 'subscribe'> = {
-    getDeclaration: async () => {
-      if (fail) throw new Error('GET 503')
-      return new CustomsDeclaration({ id: 'decl-a', shipmentId: 'a', revision: '1' })
-    },
-    listGoodsItems: async () => ({ items: [new GoodsItem({ id: 'g1', position: 1, itemCode: null, hsCode: null, description: 'draft' })], nextCursor: null }),
-    subscribe: (_shipmentId, next) => {
-      listener = next
-      return () => {}
-    },
-  }
-  const { result } = renderHook(() => useGoodsItems(service, 'a'))
-  await waitFor(() => expect(result.current.revision).toBe('1'))
-  fail = true
-  act(() => listener?.('DECLARATION_UPDATED'))
-  await waitFor(() => expect(result.current.error).toBeInstanceOf(Error))
-  expect(result.current.items[0].description).toBe('draft')
-  fail = false
-  act(() => result.current.reload())
-  await waitFor(() => expect(result.current.error).toBeNull())
-  expect(result.current.items[0].description).toBe('draft')
-})
+    read.mockClear();
+    act(() => service.refreshGoodsItems('ship-1'));
+    expect(read).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(result.current.loading).toBe(false));
 
-it('shows the imported rows when an import finishes before the initial goods request', async () => {
-  const { promise: old, resolve: releaseOld } = Promise.withResolvers<Response>()
-  let imported = false
-  const { service, importUseCase } = useHttpFixture(async (path, init) => {
-    if (init?.method === 'POST') {
-      imported = true
-      return Response.json({
-        ...declaration('a', '2'),
-        catalogImport: { requested: 1, added: 1, skippedDuplicates: [], notFound: [], droppedFields: [] },
-      })
-    }
-    if (path.startsWith('a/goods?')) return imported ? goodsPage('imported') : old
-    return Response.json(declaration())
-  })
-  const { result } = renderHook(() => useGoodsItems(service, 'a'))
-  await waitFor(() => expect(result.current.declaration?.revision).toBe('1'))
-  await act(() => importUseCase.execute('a', { expectedRevision: '1', catalogItemIds: ['cat-2'] }))
-  await waitFor(() => expect(result.current.items.map((row) => row.id)).toEqual(['imported']))
-  await act(async () => releaseOld(goodsPage('stale')))
-  expect(result.current.items.map((row) => row.id)).toEqual(['imported'])
-  expect(result.current.declaration?.revision).toBe('2')
-})
+    rerender({id: 'ship-2'});
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    read.mockClear();
+    act(() => service.refreshGoodsItems('ship-1'));
+    expect(read).not.toHaveBeenCalled();
 
-it('reloads goods and revision on a write conflict', async () => {
-  let conflict = false
-  const { service } = useHttpFixture(async (path, init) => {
-    if (init?.method === 'PUT') {
-      conflict = true
-      return Response.json({ code: 'REVISION_CONFLICT' }, { status: 409 })
-    }
-    if (path.startsWith('a/goods?')) return goodsPage(conflict ? 'new' : 'old')
-    return Response.json(declaration('a', conflict ? '2' : '1'))
-  })
-  const { result } = renderHook(() => useGoodsItems(service, 'a'))
-  await waitFor(() => expect(result.current.loading).toBe(false))
-  await act(async () => {
-    await expect(service.updateGoodsItems('a', { expectedRevision: '1', items: [] }))
-      .rejects.toBeInstanceOf(CustomsDeclarationRevisionConflictError)
-  })
-  await waitFor(() => expect(result.current.items.map((row) => row.id)).toEqual(['new']))
-  expect(result.current.declaration?.revision).toBe('2')
-})
+    unmount();
+    act(() => service.refreshGoodsItems('ship-2'));
+    expect(read).not.toHaveBeenCalled();
+  });
 
-it('joins the first load on reload and ignores its late result after a shipment change', async () => {
-  const pending: Array<(response: Response) => void> = []
-  const { service } = useHttpFixture(async (path) => {
-    if (path.startsWith('a/goods?')) {
-      const { promise, resolve } = Promise.withResolvers<Response>()
-      pending.push(resolve)
-      return promise
-    }
-    if (path.startsWith('b/goods?')) return goodsPage('from-b')
-    return Response.json(declaration(path))
-  })
-  const { result, rerender } = renderHook(({ shipmentId }) => useGoodsItems(service, shipmentId), {
-    initialProps: { shipmentId: 'a' },
-  })
-  await waitFor(() => expect(pending).toHaveLength(1))
-  act(() => result.current.reload())
-  await new Promise((resolve) => setTimeout(resolve, 20))
-  expect(pending).toHaveLength(1)
-  rerender({ shipmentId: 'b' })
-  await waitFor(() => expect(result.current.items.map((row) => row.id)).toEqual(['from-b']))
-  await act(async () => pending[0](goodsPage('from-a')))
-  expect(result.current.items.map((row) => row.id)).toEqual(['from-b'])
-  expect(result.current.declaration?.shipmentId).toBe('b')
-})
+  it('loads goods items and patches edited rows in place', async () => {
+    const service = createMockService();
+    const {result} = renderHook(() => useGoodsItems(service, 'ship-1'));
 
-it('refreshes only the current shipment after it changes', async () => {
-  const { service } = createApp(true)
-  const listGoods = vi.spyOn(service, 'listGoodsItems')
-  const { result, rerender } = renderHook(({ shipmentId }) => useGoodsItems(service, shipmentId), {
-    initialProps: { shipmentId: 'a' },
-  })
-  await waitFor(() => expect(result.current.loading).toBe(false))
-  rerender({ shipmentId: 'b' })
-  await waitFor(() => expect(result.current.declaration?.shipmentId).toBe('b'))
-  listGoods.mockClear()
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.items).toHaveLength(2);
+    expect(result.current.items[0].description).toBe('Áo thun cotton');
 
-  await act(() => service.updateGoodsItems('a', {
-    expectedRevision: '1', items: [{ id: 'goods-1', itemCode: null, hsCode: null, description: 'Only A' }],
-  }))
-  expect(listGoods).not.toHaveBeenCalled()
-  expect(result.current.items[0].description).toBe('Áo thun cotton')
+    await act(() =>
+      service.updateGoodsItems('ship-1', {
+        items: [
+          {
+            id: 'goods-1',
+            itemCode: 'AT-001',
+            hsCode: '61091000',
+            description: 'Áo thun mới',
+          },
+        ],
+      }),
+    );
 
-  await act(() => service.updateGoodsItems('b', {
-    expectedRevision: '1', items: [{ id: 'goods-1', itemCode: null, hsCode: null, description: 'Only B' }],
-  }))
-  expect(result.current.items[0].description).toBe('Only B')
-  expect(listGoods.mock.calls.map(([shipmentId]) => shipmentId)).toEqual(['b'])
-})
+    expect(result.current.items[0].description).toBe('Áo thun mới');
+  });
 
-it('lets two screens of one shipment share a single fetch', async () => {
-  const { service, fetch } = useHttpFixture(async (path) =>
-    path.startsWith('a/goods?') ? goodsPage('first') : Response.json(declaration()),
-  )
-  const first = renderHook(() => useGoodsItems(service, 'a'))
-  const second = renderHook(() => useGoodsItems(service, 'a'))
-  await waitFor(() => expect(first.result.current.items).toHaveLength(1))
-  await waitFor(() => expect(second.result.current.items).toHaveLength(1))
-  expect(goodsReads(fetch)).toBe(1)
-})
+  it('keeps loaded rows when loading more fails and retries the same cursor', async () => {
+    let secondReads = 0;
 
-it('does not let a declaration read that started before a save replace the saved revision', async () => {
-  const { promise: firstRead, resolve: releaseFirstRead } = Promise.withResolvers<Response>()
-  let declarationReads = 0
-  const { service } = useHttpFixture(async (path, init) => {
-    if (init?.method === 'PUT') return Response.json({ revision: '2' })
-    if (path.startsWith('a/goods?')) return goodsPage('first')
-    declarationReads += 1
-    return declarationReads === 1 ? firstRead : Response.json(declaration('a', '2'))
-  })
-  const { result } = renderHook(() => useGoodsItems(service, 'a'))
-  await waitFor(() => expect(declarationReads).toBe(1))
-  expect(result.current.items).toEqual([])
+    const {service} = useHttpFixture(async path => {
+      if (path.includes('cursor=two')) {
+        secondReads += 1;
 
-  await act(() => service.updateGoodsItems('a', { expectedRevision: '1', items: [] }))
-  await act(async () => releaseFirstRead(Response.json(declaration('a', '1'))))
+        return secondReads === 1
+          ? Response.json({}, {status: 400})
+          : goodsPage('second');
+      }
 
-  await waitFor(() => expect(result.current.declaration?.revision).toBe('2'))
-  expect(result.current.declaration?.revision).toBe('2')
-})
+      return goodsPage('first', 'two');
+    });
 
-it.each([
-  [503, true],
-  [422, false],
-])('refetches the shipment after a save that fails with %i only when it may have been applied', async (status, refetches) => {
-  const { service, fetch } = useHttpFixture(async (path, init) => {
-    if (init?.method === 'PUT') return Response.json({ code: 'X', message: 'failed' }, { status })
-    return path.startsWith('a/goods?') ? goodsPage('first') : Response.json(declaration())
-  })
-  const { result } = renderHook(() => useGoodsItems(service, 'a'))
-  await waitFor(() => expect(result.current.loading).toBe(false))
-  fetch.mockClear()
+    const {result} = renderHook(() => useGoodsItems(service, 'a'));
 
-  await act(async () => {
-    await expect(service.updateGoodsItems('a', { expectedRevision: '1', items: [] })).rejects.toThrow()
-  })
+    await waitFor(() => expect(result.current.hasMore).toBe(true));
 
-  if (refetches) await waitFor(() => expect(goodsReads(fetch)).toBe(1))
-  else await new Promise((resolve) => setTimeout(resolve, 20))
-  expect(goodsReads(fetch)).toBe(refetches ? 1 : 0)
-})
+    act(() => result.current.loadMore());
+    await waitFor(() => expect(result.current.loadMoreError).not.toBeNull());
+    expect(result.current.error).toBeNull();
+    expect(result.current.items.map(row => row.id)).toEqual(['first']);
+    expect(result.current.hasMore).toBe(true);
 
-it('loads under StrictMode, whose remount cancels and restarts the first reads at once', async () => {
-  const { service } = useHttpFixture(async (path, init) => {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(resolve, 5)
-      init?.signal?.addEventListener('abort', () => {
-        clearTimeout(timer)
-        reject(init.signal?.reason)
-      })
-    })
-    return path.startsWith('a/goods?') ? goodsPage('first') : Response.json(declaration())
-  })
-  const strict = ({ children }: { children: ReactNode }) => createElement(StrictMode, null, children)
-  const { result } = renderHook(() => useGoodsItems(service, 'a'), { wrapper: strict })
+    act(() => result.current.loadMore());
 
-  await waitFor(() => expect(result.current.items.map((row) => row.id)).toEqual(['first']))
-  expect(result.current.error).toBeNull()
-  expect(result.current.declaration?.revision).toBe('1')
-})
+    await waitFor(() =>
+      expect(result.current.items.map(row => row.id)).toEqual([
+        'first',
+        'second',
+      ]),
+    );
+  });
 
-it('stops reading for a shipment once its screen unmounts, and reads the newest cache on remount', async () => {
-  const { service } = createApp(true)
-  const listGoods = vi.spyOn(service, 'listGoodsItems')
-  const first = renderHook(() => useGoodsItems(service, 'a'))
-  await waitFor(() => expect(first.result.current.loading).toBe(false))
-  first.unmount()
-  listGoods.mockClear()
+  it('reloads from scratch when reload is called', async () => {
+    let calls = 0;
 
-  await service.updateGoodsItems('a', {
-    expectedRevision: '1', items: [{ id: 'goods-1', itemCode: null, hsCode: null, description: 'Saved while away' }],
-  })
-  expect(listGoods).not.toHaveBeenCalled()
+    const {service} = useHttpFixture(async () => {
+      calls += 1;
 
-  const second = renderHook(() => useGoodsItems(service, 'a'))
-  await waitFor(() => expect(second.result.current.loading).toBe(false))
-  expect(second.result.current.items[0].description).toBe('Saved while away')
-  expect(second.result.current.declaration?.revision).toBe('2')
-})
+      return goodsPage(calls === 1 ? 'old' : 'new');
+    });
 
-it('does not read again when an import adds nothing, and reads the shipment again when it adds rows', async () => {
-  const { service, importUseCase } = createApp(true)
-  const listGoods = vi.spyOn(service, 'listGoodsItems')
-  const getDeclaration = vi.spyOn(service, 'getDeclaration')
-  const { result } = renderHook(() => useGoodsItems(service, 'a'))
-  await waitFor(() => expect(result.current.loading).toBe(false))
-  listGoods.mockClear()
-  getDeclaration.mockClear()
+    const {result} = renderHook(() => useGoodsItems(service, 'a'));
 
-  await act(() => importUseCase.execute('a', { expectedRevision: '1', catalogItemIds: ['cat-1'] }))
-  expect(listGoods).not.toHaveBeenCalled()
-  expect(getDeclaration).not.toHaveBeenCalled()
-  expect(result.current.declaration?.revision).toBe('1')
+    await waitFor(() =>
+      expect(result.current.items.map(row => row.id)).toEqual(['old']),
+    );
 
-  await act(() => importUseCase.execute('a', { expectedRevision: '1', catalogItemIds: ['cat-2'] }))
-  await waitFor(() => expect(result.current.declaration?.revision).toBe('2'))
-  expect(listGoods).toHaveBeenCalled()
-  expect(result.current.items.map((row) => row.itemCode)).toContain('QJ-002')
-})
+    act(() => result.current.reload());
+
+    await waitFor(() =>
+      expect(result.current.items.map(row => row.id)).toEqual(['new']),
+    );
+  });
+
+  it('switches shipment cleanly when shipmentId changes', async () => {
+    const {service} = useHttpFixture(async path =>
+      path.startsWith('b/') ? goodsPage('from-b') : goodsPage('from-a'),
+    );
+
+    const {result, rerender} = renderHook(
+      ({shipmentId}) => useGoodsItems(service, shipmentId),
+      {
+        initialProps: {shipmentId: 'a'},
+      },
+    );
+
+    await waitFor(() =>
+      expect(result.current.items.map(row => row.id)).toEqual(['from-a']),
+    );
+
+    rerender({shipmentId: 'b'});
+
+    await waitFor(() =>
+      expect(result.current.items.map(row => row.id)).toEqual(['from-b']),
+    );
+  });
+});

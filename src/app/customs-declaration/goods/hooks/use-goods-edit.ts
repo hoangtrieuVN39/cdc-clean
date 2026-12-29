@@ -1,246 +1,345 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
-  isValidGoodsItemEditValue,
-  normalizeGoodsItemEditValue,
+  CustomsDeclarationRevisionConflictError,
   type CustomsDeclarationService,
-  type GoodsImportResponse,
   type GoodsItem,
   type GoodsItemEditField,
   type UpdateGoodsItemInput,
-} from '@/modules/customs-declaration'
-import { useT } from '@/app/customs-declaration/i18n/i18n'
-import { EMPTY_DRAFTS, EDITABLE_FIELDS, hasInvalidDraft, isDraftInvalid, setDraftField, type GoodsDrafts } from '../model/goods-edit-draft'
-import { goodsUpdateFailureEffect, type GoodsUpdateEffect } from '../model/goods-update-effect'
-import { getGoodsSaveStatus, type GoodsSaveStatus } from '../model/goods-save-status'
+} from '@/modules/customs-declaration';
+import type { Pagination } from '@/shared/hooks/use-cursor-pagination';
+import {
+  EMPTY_DRAFTS,
+  draftValue,
+  hasInvalidDraft,
+  isDraftField,
+  isDraftInvalid,
+  removeSavedDrafts,
+  sendableInputs,
+  setDraftField,
+  type GoodsDrafts,
+  type GoodsEditState,
+} from '../model/goods-edit-draft';
+import { getGoodsSaveStatus, type SaveResult } from '../model/goods-save-status';
+import type { GoodsEditFailure } from '../model/goods-update-result';
 
-type RunImport = (revision: string, signal: AbortSignal) => Promise<GoodsImportResponse>
+/** Wait time after the latest keystroke before triggering an automatic save. */
+const AUTOSAVE_DEBOUNCE_MS = 60_000;
 
-/** Not sent: an earlier write in the queue failed, the row is no longer loaded, or no revision is read yet. */
-export class GoodsWriteSkippedError extends Error {}
+type InputsById = ReadonlyMap<string, UpdateGoodsItemInput>;
 
-export interface GoodsEditState {
-  valueOf: (item: GoodsItem, field: GoodsItemEditField) => string
-  isInvalid: (item: GoodsItem, field: GoodsItemEditField) => boolean
-  setField: (item: GoodsItem, field: GoodsItemEditField, value: string) => void
-  finishField: (item: GoodsItem, field: GoodsItemEditField) => void
-  /** Runs an import in the write queue with the revision the queue holds; Platform checks it. */
-  enqueueImport: (signal: AbortSignal, run: RunImport) => Promise<GoodsImportResponse>
-  status: GoodsSaveStatus
-  hasUnsaved: boolean
-  missingDrafts: GoodsDrafts
-  discardDraft: (rowId: string) => void
+/** Latest hook values read by async callbacks and page-leave handlers without re-subscribing effects. */
+interface GoodsEditSnapshot {
+  drafts: GoodsDrafts;
+  items: readonly GoodsItem[];
+  shipmentId: string;
+  onFailure: (failure: GoodsEditFailure) => void;
 }
 
-type AckedRows = ReadonlyMap<string, UpdateGoodsItemInput>
-const NO_ROWS: AckedRows = new Map()
-
-const cellKey = (id: string, field: GoodsItemEditField) => JSON.stringify([id, field])
-const sameValue = (a: string | null | undefined, b: string | null | undefined) =>
-  normalizeGoodsItemEditValue(a ?? '') === normalizeGoodsItemEditValue(b ?? '')
-const ignore = () => undefined
-
-function withoutField(drafts: GoodsDrafts, id: string, field: GoodsItemEditField): GoodsDrafts {
-  const row = drafts.get(id)
-  if (row?.[field] === undefined) return drafts
-  const next = new Map(drafts)
-  const remaining = { ...row }
-  delete remaining[field]
-  if (Object.keys(remaining).length === 0) next.delete(id)
-  else next.set(id, remaining)
-  return next
+interface UseGoodsEditOptions {
+  onFailure: (failure: GoodsEditFailure) => void;
 }
 
 /**
- * Keeps typed text apart from saved rows and sends a cell when it is finished (blur / Enter).
- * Writes run one at a time; each sends the revision of the previous ACK, or of the latest read,
- * and Platform answers a stale one with a conflict. A failed write skips the writes queued behind it,
- * keeping their drafts, so the user retries them against the reloaded revision.
+ * Keeps typed text as drafts until Platform has saved it.
+ * A save starts 60 s after the last edit, on the import button, on "retry", on leaving the screen, or on closing the tab.
+ * Steps: drafts -> valid rows -> PUT -> cache event updates the table (`useGoodsItems`) -> saved drafts are removed.
+ * When the declaration changed elsewhere, the table reloads and the drafts stay until the user retries.
  */
 export function useGoodsEdit(
-  customsDeclarationService: Pick<CustomsDeclarationService, 'updateGoodsItems'>,
+  customsDeclarationService: Pick<
+    CustomsDeclarationService,
+    'updateGoodsItems'
+  >,
   shipmentId: string,
-  revision: string | null,
-  items: readonly GoodsItem[],
-  onFailure: (effect: GoodsUpdateEffect) => void,
+  goodsItems: Omit<Pagination<GoodsItem>, 'reset' | 'setItems'>,
+  { onFailure }: UseGoodsEditOptions,
 ): GoodsEditState {
-  const t = useT()
-  const [drafts, setDrafts] = useState<GoodsDrafts>(EMPTY_DRAFTS)
-  const [acked, setAcked] = useState<AckedRows>(NO_ROWS)
-  const [saving, setSaving] = useState(0)
-  const [result, setResult] = useState<'saved' | 'failed' | null>(null)
-  const draftsRef = useRef(drafts)
-  const ackedRef = useRef(acked)
-  const latest = useRef({ items, revision, onFailure })
-  /** Revision of the last ACK in the queue; null means "use the latest read". */
-  const head = useRef<string | null>(null)
-  /** Revisions this queue sent or was given; a read outside them is someone else's change. */
-  const known = useRef(new Set<string>())
-  const readGeneration = useRef(0)
-  const failureEpoch = useRef(0)
-  const tail = useRef<Promise<void> | null>(null)
-  const queued = useRef(0)
-  const editVersion = useRef(new Map<string, number>())
-  const sentVersion = useRef(new Map<string, number>())
-  const pendingCells = useRef(new Map<string, number>())
-  const lifetime = useRef<AbortController | null>(null)
+  const { items, loading, loadingMore, error, loadMoreError, hasMore, loadMore } =
+    goodsItems;
+  const [drafts, setDrafts] = useState<GoodsDrafts>(EMPTY_DRAFTS);
+  const [autosaveDueAt, setAutosaveDueAt] = useState<number | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const [lastSaveResult, setLastSaveResult] = useState<SaveResult | null>(null);
 
-  useLayoutEffect(() => {
-    latest.current = { items, revision, onFailure }
-  }, [items, revision, onFailure])
+  // `null` when idle. Only one save runs at a time, except for the last one sent when the tab closes.
+  // The promise never rejects.
+  const activeSaveRef = useRef<Promise<SaveResult> | null>(null);
 
-  useLayoutEffect(() => {
-    const controller = new AbortController()
-    lifetime.current = controller
-    return () => controller.abort()
-  }, [])
+  // Rows sent but not confirmed: the save is running, or it failed and Platform may still have applied it.
+  const unconfirmedIdsRef = useRef<ReadonlySet<string>>(new Set());
+  const isMountedRef = useRef(true);
 
-  const commitDrafts = useCallback((next: GoodsDrafts) => {
-    if (draftsRef.current === next) return
-    draftsRef.current = next
-    setDrafts(next)
-  }, [])
+  // Keep latest state in a ref so timers, page-leave listeners and unmount cleanup always flush current drafts.
+  const latestStateRef = useRef<GoodsEditSnapshot>({
+    drafts,
+    items,
+    shipmentId,
+    onFailure,
+  });
 
-  const commitAcked = useCallback((next: AckedRows) => {
-    if (ackedRef.current === next) return
-    ackedRef.current = next
-    setAcked(next)
-  }, [])
+  latestStateRef.current = { drafts, items, shipmentId, onFailure };
 
-  useEffect(() => {
-    if (queued.current === 0) head.current = null
-    if (revision === null || known.current.has(revision)) return
-    // Someone else's revision: its rows are the truth, so our acknowledged overlays step aside.
-    known.current = new Set([revision])
-    readGeneration.current += 1
-    commitAcked(NO_ROWS)
-  }, [revision, commitAcked])
+  const hasInvalidDrafts = hasInvalidDraft(drafts, items);
 
-  const enqueue = useCallback(<T,>(
-    signal: AbortSignal,
-    run: (expected: string) => Promise<T>,
-    ackRevision: (value: T) => string | null,
-  ): Promise<T> => {
-    const epoch = failureEpoch.current
-    queued.current += 1
-    const execute = async () => {
-      signal.throwIfAborted()
-      const expected = head.current ?? latest.current.revision
-      if (epoch !== failureEpoch.current || expected === null) throw new GoodsWriteSkippedError()
-      known.current.add(expected)
-      try {
-        const value = await run(expected)
-        const next = ackRevision(value)
-        if (next !== null) {
-          head.current = next
-          known.current.add(next)
-        }
-        return value
-      } catch (error) {
-        if (!signal.aborted) {
-          failureEpoch.current += 1
-          head.current = null
-        }
-        throw error
+  const { status, hasUnsavedChanges } = getGoodsSaveStatus(
+    isSaving,
+    lastSaveResult,
+    hasInvalidDrafts,
+    drafts.size,
+  );
+
+  // --- Cells: read and edit drafts ---
+
+  /** Returns the current display value for a cell (draft if edited, otherwise saved value). */
+  const valueOf = useCallback(
+    (item: GoodsItem, field: GoodsItemEditField) =>
+      draftValue(drafts, item, field),
+    [drafts],
+  );
+
+  /** Returns whether a specific cell has unsaved edits (used to render muted text until saved). */
+  const isUnsaved = useCallback(
+    (item: GoodsItem, field: GoodsItemEditField) =>
+      isDraftField(drafts, item, field),
+    [drafts],
+  );
+
+  /** Returns whether a specific cell currently fails validation. */
+  const isInvalid = useCallback(
+    (item: GoodsItem, field: GoodsItemEditField) =>
+      isDraftInvalid(drafts, item, field),
+    [drafts],
+  );
+
+  /** Records a cell edit, resets the debounce deadline, and clears the last save result. */
+  const setField = useCallback(
+    (item: GoodsItem, field: GoodsItemEditField, value: string) => {
+      const isUnconfirmed = unconfirmedIdsRef.current.has(item.id);
+
+      setDrafts(current =>
+        setDraftField(current, item, field, value, isUnconfirmed),
+      );
+
+      setAutosaveDueAt(Date.now() + AUTOSAVE_DEBOUNCE_MS);
+      setLastSaveResult(null);
+    },
+    [],
+  );
+
+  // --- Save: each function calls the next one ---
+
+  // The save functions read changing values from refs only, so effects may call them from an older render.
+
+  /** Saves on the user's request and says why when something is left unsaved; a failed request already said so. */
+  const save = async (): Promise<boolean> => {
+    const result = await saveDrafts();
+    const latest = latestStateRef.current;
+    if (result === 'saved') {
+      return true;
+    }
+
+    if (hasInvalidDraft(latest.drafts, latest.items)) {
+      latest.onFailure({ reason: 'invalidRows' });
+    } else if (result === 'leftover') {
+      latest.onFailure({ reason: 'typedMeanwhile' });
+    }
+
+    return false;
+  };
+
+  /** Saves the drafts. While another save is running, waits for it and then sends only what it left behind. */
+  const saveDrafts = async (): Promise<SaveResult> => {
+    if (activeSaveRef.current) {
+      const result = await activeSaveRef.current;
+
+      // Outdated rows must be reloaded and checked by the user first.
+      return result === 'saved' || result === 'outdated'
+        ? result
+        : saveDrafts();
+    }
+
+    return sendDrafts();
+  };
+
+  /** Sends every valid changed row right away, even rows that a running save already covers. */
+  const sendDrafts = async (): Promise<SaveResult> => {
+    const latest = latestStateRef.current;
+    const inputs = sendableInputs(latest.drafts, latest.items);
+    if (inputs.length === 0) {
+      return latest.drafts.size === 0 ? 'saved' : 'leftover';
+    }
+
+    const inputsById = new Map(inputs.map(input => [input.id, input]));
+
+    unconfirmedIdsRef.current = new Set([
+      ...unconfirmedIdsRef.current,
+      ...inputsById.keys(),
+    ]);
+
+    activeSaveRef.current = sendInputs(inputsById);
+    const result = await activeSaveRef.current;
+    activeSaveRef.current = null;
+    return result;
+  };
+
+  /** Calls Platform and updates the save status; a failure is reported here and returned, not thrown. */
+  const sendInputs = async (inputsById: InputsById): Promise<SaveResult> => {
+    let result: SaveResult;
+
+    setIsSaving(true);
+
+    try {
+      await customsDeclarationService.updateGoodsItems(
+        latestStateRef.current.shipmentId,
+        {
+          items: [...inputsById.values()],
+        },
+      );
+
+      result = applySavedInputs(inputsById);
+    } catch (error) {
+      result = 'failed';
+      if (error instanceof CustomsDeclarationRevisionConflictError) {
+        result = 'outdated';
+        // Platform now refuses every earlier request too, so the reloaded rows are final.
+        unconfirmedIdsRef.current = new Set();
+      }
+      // After unmount the cleanup effect reports the final result instead.
+      if (isMountedRef.current) {
+        latestStateRef.current.onFailure({ reason: 'saveFailed', error });
       }
     }
-    const previous = tail.current
-    const operation = previous === null ? execute() : previous.then(execute)
-    const settled = operation.then(ignore, ignore)
-    tail.current = settled
-    void settled.then(() => {
-      queued.current -= 1
-      if (tail.current === settled) tail.current = null
-    })
-    return operation
-  }, [])
 
-  const enqueueImport = useCallback((signal: AbortSignal, run: RunImport) =>
-    enqueue(signal, (expected) => run(expected, signal), (value) => value.customsDeclaration.revision), [enqueue])
+    setLastSaveResult(result);
+    setIsSaving(false);
 
-  const valueOf = useCallback((item: GoodsItem, field: GoodsItemEditField) =>
-    drafts.get(item.id)?.[field] ?? ((acked.get(item.id) ?? item)[field] ?? ''), [drafts, acked])
-  const isInvalid = useCallback((item: GoodsItem, field: GoodsItemEditField) => isDraftInvalid(drafts, item, field), [drafts])
+    return result;
+  };
 
-  const setField = useCallback((item: GoodsItem, field: GoodsItemEditField, value: string) => {
-    const key = cellKey(item.id, field)
-    editVersion.current.set(key, (editVersion.current.get(key) ?? 0) + 1)
-    const base = ackedRef.current.get(item.id) ?? item
-    setResult(null)
-    commitDrafts(setDraftField(draftsRef.current, base, field, value, (pendingCells.current.get(key) ?? 0) > 0))
-  }, [commitDrafts])
+  /** Removes the saved values from the drafts, keeping any text typed while the request was running. */
+  const applySavedInputs = (inputsById: InputsById): SaveResult => {
+    unconfirmedIdsRef.current = new Set(
+      [...unconfirmedIdsRef.current].filter(id => !inputsById.has(id)),
+    );
 
-  const discardDraft = useCallback((rowId: string) => {
-    if (!draftsRef.current.has(rowId)) return
-    for (const field of EDITABLE_FIELDS) {
-      const key = cellKey(rowId, field)
-      editVersion.current.set(key, (editVersion.current.get(key) ?? 0) + 1)
-    }
-    const next = new Map(draftsRef.current)
-    next.delete(rowId)
-    commitDrafts(next)
-  }, [commitDrafts])
+    setDrafts(current => removeSavedDrafts(current, inputsById));
 
-  const finishField = useCallback((item: GoodsItem, field: GoodsItemEditField) => {
-    const key = cellKey(item.id, field)
-    const typed = draftsRef.current.get(item.id)?.[field]
-    const signal = lifetime.current?.signal
-    const version = editVersion.current.get(key) ?? 0
-    if (typed === undefined || !signal || !isValidGoodsItemEditValue(field, typed) || sentVersion.current.get(key) === version) return
+    // A save waiting for this one starts before the next render, so it needs the saved rows and drafts now.
+    const latest = latestStateRef.current;
 
-    const value = normalizeGoodsItemEditValue(typed)
-    const generation = readGeneration.current
-    sentVersion.current.set(key, version)
-    pendingCells.current.set(key, (pendingCells.current.get(key) ?? 0) + 1)
-    setSaving((count) => count + 1)
+    const items = latest.items.map(item => {
+      const input = inputsById.get(item.id);
 
-    void enqueue(signal, async (expected) => {
-      const loaded = latest.current.items.find((row) => row.id === item.id)
-      if (!loaded) throw new GoodsWriteSkippedError()
-      const base = ackedRef.current.get(item.id) ?? loaded
-      if (sameValue(base[field], value)) return null
-      const row: UpdateGoodsItemInput = {
-        id: item.id, itemCode: base.itemCode, hsCode: base.hsCode, description: base.description, [field]: value,
-      }
-      const response = await customsDeclarationService.updateGoodsItems(shipmentId, { expectedRevision: expected, items: [row] }, signal)
-      signal.throwIfAborted()
-      return { revision: response.revision, row }
-    }, (outcome) => outcome?.revision ?? null).then((outcome) => {
-      // A read of someone else's revision arrived meanwhile: its rows win over this ACK's overlay.
-      if (outcome && generation === readGeneration.current) {
-        commitAcked(new Map(ackedRef.current).set(outcome.row.id, outcome.row))
-      }
-      if ((editVersion.current.get(key) ?? 0) === version) commitDrafts(withoutField(draftsRef.current, item.id, field))
-      setResult('saved')
-    }, (error: unknown) => {
-      if (sentVersion.current.get(key) === version) sentVersion.current.delete(key)
-      if (signal.aborted || draftsRef.current.get(item.id)?.[field] === undefined) return
-      setResult('failed')
-      if (error instanceof GoodsWriteSkippedError) return
-      const effect = goodsUpdateFailureEffect(error, t)
-      if (effect.toast) latest.current.onFailure(effect)
-    }).finally(() => {
-      const left = (pendingCells.current.get(key) ?? 1) - 1
-      if (left === 0) pendingCells.current.delete(key)
-      else pendingCells.current.set(key, left)
-      if (!signal.aborted) setSaving((count) => count - 1)
-    })
-  }, [commitAcked, commitDrafts, customsDeclarationService, enqueue, shipmentId, t])
+      return input ? item.withEdits(input) : item;
+    });
 
-  const invalid = useMemo(() => hasInvalidDraft(items, drafts), [items, drafts])
-  const missingDrafts = useMemo(() => {
-    if (drafts.size === 0) return EMPTY_DRAFTS
-    const visible = new Set(items.map((item) => item.id))
-    return new Map([...drafts].filter(([id]) => !visible.has(id)))
-  }, [items, drafts])
-  const { status, hasUnsaved } = getGoodsSaveStatus(saving > 0, result, invalid, drafts.size)
+    const drafts = removeSavedDrafts(latest.drafts, inputsById);
+    latestStateRef.current = { ...latest, items, drafts };
 
+    return drafts.size === 0 ? 'saved' : 'leftover';
+  };
+
+  // --- When a save starts by itself ---
+
+  // Schedule autosave after the debounce deadline; pause while saving or after a failure until the user retries or edits.
   useEffect(() => {
-    if (!hasUnsaved) return
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault()
-    window.addEventListener('beforeunload', warn)
-    return () => window.removeEventListener('beforeunload', warn)
-  }, [hasUnsaved])
+    if (
+      autosaveDueAt === null ||
+      isSaving ||
+      status === 'failed' ||
+      drafts.size === 0
+    ) {
+      return;
+    }
 
-  return { valueOf, isInvalid, setField, finishField, enqueueImport, status, hasUnsaved, missingDrafts, discardDraft }
+    // An in-flight save may delay the next batch without moving its deadline.
+    const delay = Math.max(0, autosaveDueAt - Date.now());
+    const timer = setTimeout(() => void saveDrafts(), delay);
+
+    return () => clearTimeout(timer);
+  }, [autosaveDueAt, drafts.size, isSaving, status]);
+
+  // Save when navigating away within the app (component unmount), and say so if anything is left behind.
+  useEffect(() => {
+    isMountedRef.current = true;
+
+    return () => {
+      isMountedRef.current = false;
+
+      void saveDrafts().then(result => {
+        if (result !== 'saved') {
+          latestStateRef.current.onFailure({ reason: 'leftUnsaved' });
+        }
+      });
+    };
+  }, []);
+
+  // Warn before the tab closes, and save only once it really does.
+  useEffect(() => {
+    if (!hasUnsavedChanges) {
+      return;
+    }
+
+    const handleBeforeUnload = (event: BeforeUnloadEvent) =>
+      event.preventDefault();
+
+    // Too late to wait for a running save, so send everything at once.
+    const handlePageHide = () => void sendDrafts();
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pagehide', handlePageHide);
+
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [hasUnsavedChanges]);
+
+  // --- After the rows change: match the drafts to them ---
+
+  // Once the rows reload, a draft that Platform already holds is no longer a change.
+  useEffect(() => {
+    const confirmedItemsById = new Map(
+      items
+        .filter(item => !unconfirmedIdsRef.current.has(item.id))
+        .map(item => [item.id, item]),
+    );
+
+    setDrafts(current => removeSavedDrafts(current, confirmedItemsById));
+  }, [items]);
+
+  // A reload brings back only the first page: load on until every edited row is there, and drop drafts of deleted rows.
+  useEffect(() => {
+    const loadedIds = new Set(items.map(item => item.id));
+    const isComplete = [...drafts.keys()].every(id => loadedIds.has(id));
+    const isListReady =
+      !loading && !loadingMore && error == null && loadMoreError == null;
+
+    if (isComplete || !isListReady) {
+      return;
+    }
+
+    if (hasMore) {
+      loadMore();
+      return;
+    }
+
+    setDrafts(
+      current => new Map([...current].filter(([id]) => loadedIds.has(id))),
+    );
+
+    latestStateRef.current.onFailure({ reason: 'rowsGone' });
+  }, [
+    drafts,
+    items,
+    loading,
+    loadingMore,
+    error,
+    loadMoreError,
+    hasMore,
+    loadMore,
+  ]);
+
+  return { valueOf, isUnsaved, isInvalid, setField, status, save };
 }

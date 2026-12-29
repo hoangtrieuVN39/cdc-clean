@@ -4,7 +4,7 @@ import { createContext, useContext, type ReactNode } from 'react'
 
 import { viMessages, type MessageKey } from './messages.vi'
 
-export type TranslateParams = Readonly<Record<string, string | number>>
+type TranslateParams = Readonly<Record<string, string | number>>
 export type Translate = (key: MessageKey, params?: TranslateParams) => string
 
 export function createTranslator(messages: Readonly<Record<MessageKey, string>> = viMessages): Translate {
