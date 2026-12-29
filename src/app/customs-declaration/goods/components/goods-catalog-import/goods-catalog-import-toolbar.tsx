@@ -1,34 +1,47 @@
-'use client'
+'use client';
 
-import { RefreshCw, Search } from '@logiup/icons'
-import { Input } from '@logiup/ui'
+import {RefreshCw, Search} from '@logiup/icons';
+import {Input} from '@logiup/ui';
 
-import { COLOR } from '@/shared/ui/design-tokens'
-import { useT, type MessageKey } from '@/app/customs-declaration/i18n/i18n'
-import { GOODS_CATALOG_TABS, type GoodsCatalogTab } from '../../model/goods-catalog-selection'
-import { useCatalog } from './hooks/use-catalog'
+import {COLOR} from '@/shared/ui/design-tokens';
+import {useT, type MessageKey} from '@/app/customs-declaration/i18n/i18n';
+import {
+  GOODS_CATALOG_TABS,
+  type GoodsCatalogFilter,
+  type GoodsCatalogTab,
+} from '../../model/goods-catalog-selection';
 
 const TAB_LABEL: Record<GoodsCatalogTab, MessageKey> = {
   ALL: 'goodsImportTabAll',
   SELECTED: 'goodsImportTabSelected',
   UNSELECTED: 'goodsImportTabUnselected',
+};
+
+interface GoodsCatalogImportToolbarProps {
+  filter: GoodsCatalogFilter;
+  loading: boolean;
+  onReload: () => void;
 }
 
-/** Catalogue label, search box, "Tất cả / Đã chọn / Chưa chọn" switcher and reload button. */
-export function GoodsCatalogImportToolbar() {
-  const t = useT()
-  const { search, setSearch, activeTab, setActiveTab, loading, reload } = useCatalog()
+/** Catalogue label, search box, tab switcher and reload button. */
+export function GoodsCatalogImportToolbar({
+  filter,
+  loading,
+  onReload,
+}: GoodsCatalogImportToolbarProps) {
+  const t = useT();
+
   return (
     <div className="mt-[10px] flex flex-wrap items-center justify-between gap-3 px-1 py-[6px]">
-      <span className="pl-2 text-sm font-semibold" style={{ color: COLOR.grey }}>
+      <span className="pl-2 text-sm font-semibold" style={{color: COLOR.grey}}>
         {t('goodsImportCatalogLabel')}
       </span>
       <div className="flex flex-wrap items-center gap-3">
         <div className="relative w-[330px] shrink-0">
           <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
+            value={filter.search}
+            onChange={event => filter.setSearch(event.target.value)}
             placeholder={t('goodsImportSearchPlaceholder')}
             aria-label={t('goodsImportSearchPlaceholder')}
             className="h-[1.875rem] w-full truncate rounded-[6px] border-border bg-background pl-9 text-xs"
@@ -38,18 +51,21 @@ export function GoodsCatalogImportToolbar() {
           role="tablist"
           className="flex h-[30px] w-[224px] shrink-0 items-center justify-between rounded-[0.3125rem] border border-border bg-card p-[6px]"
         >
-          {GOODS_CATALOG_TABS.map((tab) => (
+          {GOODS_CATALOG_TABS.map(tab => (
             <button
               key={tab}
               type="button"
               role="tab"
-              aria-selected={activeTab === tab}
-              onClick={() => setActiveTab(tab)}
-              className={`h-[25px] cursor-pointer rounded-[0.3125rem] px-2 py-1.5 text-xs whitespace-nowrap transition-colors ${activeTab === tab ? 'font-bold' : 'font-medium'}`}
+              aria-selected={filter.activeTab === tab}
+              onClick={() => filter.setActiveTab(tab)}
+              className={`h-[25px] cursor-pointer rounded-[0.3125rem] px-2 py-1.5 text-xs whitespace-nowrap transition-colors ${filter.activeTab === tab ? 'font-bold' : 'font-medium'}`}
               style={
-                activeTab === tab
-                  ? { backgroundColor: COLOR.tableHeader, color: COLOR.onTableHeader }
-                  : { color: COLOR.grey }
+                filter.activeTab === tab
+                  ? {
+                      backgroundColor: COLOR.tableHeader,
+                      color: COLOR.onTableHeader,
+                    }
+                  : {color: COLOR.grey}
               }
             >
               {t(TAB_LABEL[tab])}
@@ -58,15 +74,18 @@ export function GoodsCatalogImportToolbar() {
         </div>
         <button
           type="button"
-          onClick={reload}
+          onClick={onReload}
           disabled={loading}
           title={t('goodsImportReload')}
           aria-label={t('goodsImportReload')}
           className="mr-1.5 flex shrink-0 cursor-pointer items-center justify-center rounded p-1 transition-colors hover:bg-[var(--muted-foreground)]/10 disabled:cursor-not-allowed disabled:opacity-60"
         >
-          <RefreshCw className={`size-[1.125rem] ${loading ? 'animate-spin' : ''}`} style={{ color: COLOR.grey }} />
+          <RefreshCw
+            className={`size-[1.125rem] ${loading ? 'animate-spin' : ''}`}
+            style={{color: COLOR.grey}}
+          />
         </button>
       </div>
     </div>
-  )
+  );
 }
