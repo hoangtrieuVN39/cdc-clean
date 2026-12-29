@@ -42,7 +42,9 @@ export function ConfirmDialog({
     <AlertDialog
       open={open}
       onOpenChange={(nextOpen) => {
-        if (!nextOpen) onCancel()
+        if (!nextOpen) {
+          onCancel()
+        }
       }}
     >
       <AlertDialogContent className="max-w-sm! gap-4 rounded-2xl p-6 shadow-xl sm:max-w-md!">
