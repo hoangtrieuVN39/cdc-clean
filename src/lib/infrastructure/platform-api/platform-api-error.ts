@@ -1,5 +1,5 @@
 /** Transport-level failures; modules map these to their own domain errors. */
-export type PlatformApiErrorCode =
+type PlatformApiErrorCode =
   | 'HTTP_ERROR'
   | 'NETWORK_ERROR'
   | 'RESPONSE_PARSE_ERROR'

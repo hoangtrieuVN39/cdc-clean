@@ -7,7 +7,7 @@ import { createPlatformApiClient } from '@/lib/infrastructure/platform-api'
 
 import { ANALYTICS, CLOCK, ID_GENERATOR, PLATFORM_API_CLIENT } from './tokens'
 
-export interface InfrastructureOptions {
+interface InfrastructureOptions {
   platformBaseUrl: string
 }
 
